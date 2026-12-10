@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ ${EUID} -ne 0 ]]; then exec sudo bash "$0" "$@"; fi
+if [[ ${EUID} -ne 0 ]]; then
+  if command -v sudo >/dev/null 2>&1; then
+    exec sudo bash "$0" "$@"
+  else
+    echo '请以 root 身份运行：bash upgrade.sh' >&2
+    exit 1
+  fi
+fi
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 [[ -f .env ]] || { echo '.env 不存在，拒绝升级' >&2; exit 1; }

@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ ${EUID} -ne 0 ]]; then exec sudo bash "$0" "$@"; fi
+# 需要 root：优先 sudo，没有 sudo 就直接报错（最小化 Debian 镜像常不带 sudo）
+if [[ ${EUID} -ne 0 ]]; then
+  if command -v sudo >/dev/null 2>&1; then
+    exec sudo bash "$0" "$@"
+  else
+    echo '请以 root 身份运行：bash install.sh' >&2
+    exit 1
+  fi
+fi
 
 REPO_URL="https://github.com/wuxiansheng8/bnzifeijiankong.git"
 if [[ ! -f docker-compose.yml ]]; then
   apt-get update
-  apt-get install -y git curl ca-certificates
+  apt-get install -y git curl ca-certificates iproute2
   install_dir="/opt/bnzifeijiankong"
   if [[ -d "$install_dir/.git" ]]; then
     git -C "$install_dir" pull --ff-only
@@ -22,7 +30,7 @@ if [[ ! -r /etc/os-release ]]; then echo '无法识别操作系统' >&2; exit 1;
 . /etc/os-release
 case "${ID:-}" in debian|ubuntu) ;; *) echo '仅支持 Debian/Ubuntu 系' >&2; exit 1 ;; esac
 apt-get update
-apt-get install -y curl git sqlite3 openssl
+apt-get install -y curl git sqlite3 openssl iproute2
 if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
   curl -fsSL https://get.docker.com | sh
   systemctl enable --now docker
@@ -32,7 +40,9 @@ systemctl enable --now docker
 read -r -p '网页端口 [8080]: ' WEB_PORT
 WEB_PORT=${WEB_PORT:-8080}
 if [[ ! "$WEB_PORT" =~ ^[0-9]{1,5}$ ]] || (( WEB_PORT < 1 || WEB_PORT > 65535 )); then echo '端口无效' >&2; exit 1; fi
-if ss -tln | awk '{print $4}' | grep -Eq "(^|:)${WEB_PORT}$"; then echo "端口 $WEB_PORT 已占用" >&2; exit 1; fi
+if command -v ss >/dev/null 2>&1; then
+  if ss -tln | awk '{print $4}' | grep -Eq "(^|:)${WEB_PORT}$"; then echo "端口 $WEB_PORT 已占用" >&2; exit 1; fi
+fi
 read -r -p '网页账号 [admin]: ' WEB_USER
 WEB_USER=${WEB_USER:-admin}
 read -r -s -p '网页密码（8–72 字节，回车随机生成）: ' PASS; echo
