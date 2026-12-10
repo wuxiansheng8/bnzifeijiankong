@@ -13,6 +13,11 @@ fi
 
 REPO_URL="https://github.com/wuxiansheng8/bnzifeijiankong.git"
 if [[ ! -f docker-compose.yml ]]; then
+  # 已经 clone 过：直接进安装目录继续，不重复 apt / clone
+  if [[ -f /opt/bnzifeijiankong/docker-compose.yml ]]; then
+    cd /opt/bnzifeijiankong
+    exec bash /opt/bnzifeijiankong/scripts/install.sh "$@"
+  fi
   apt-get update
   apt-get install -y git curl ca-certificates iproute2
   install_dir="/opt/bnzifeijiankong"
@@ -21,21 +26,30 @@ if [[ ! -f docker-compose.yml ]]; then
   elif [[ -e "$install_dir" ]]; then
     echo "安装目录已存在但不是 Git 仓库：$install_dir" >&2; exit 1
   else
-    git clone "$REPO_URL" "$install_dir"
+    echo "正在克隆代码到 $install_dir ..."
+    git clone --depth 1 "$REPO_URL" "$install_dir"
   fi
+  cd "$install_dir"
   exec bash "$install_dir/scripts/install.sh" "$@"
 fi
 
 if [[ ! -r /etc/os-release ]]; then echo '无法识别操作系统' >&2; exit 1; fi
 . /etc/os-release
 case "${ID:-}" in debian|ubuntu) ;; *) echo '仅支持 Debian/Ubuntu 系' >&2; exit 1 ;; esac
-apt-get update
-apt-get install -y curl git sqlite3 openssl iproute2
+# apt 前置依赖：已装则秒过（apt 会输出 "already the newest version"）
+echo '检查系统依赖（git / curl / sqlite3 / openssl / iproute2）...'
+apt-get update -qq
+apt-get install -y curl git sqlite3 openssl iproute2 >/dev/null
+echo '系统依赖就绪。'
 if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+  echo '未检测到 Docker，开始安装（约 1–3 分钟）...'
   curl -fsSL https://get.docker.com | sh
   systemctl enable --now docker
+  echo 'Docker 安装完成。'
+else
+  echo 'Docker 已安装，跳过。'
 fi
-systemctl enable --now docker
+systemctl enable --now docker >/dev/null 2>&1 || true
 
 read -r -p '网页端口 [8080]: ' WEB_PORT
 WEB_PORT=${WEB_PORT:-8080}
