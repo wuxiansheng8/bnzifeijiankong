@@ -1,12 +1,21 @@
 <script setup lang="ts">
 import { ref, reactive, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { NDrawer, NDrawerContent, NButton, NSpin } from 'naive-ui'
-import * as echarts from 'echarts'
+// 按需引入 echarts：全量 `import * as echarts from 'echarts'` 会把整个 echarts
+// （含所有图表类型/坐标系/渲染器）打进构建，Node 构建时堆内存撑到 250MB 上限而 OOM。
+// 折线图只需要 LineChart + GridComponent + TooltipComponent + CanvasRenderer。
+import * as echarts from 'echarts/core'
+import { LineChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import type { EChartsType, EChartsCoreOption } from 'echarts/core'
 import GlassCard from '@/components/GlassCard.vue'
 import Countdown from '@/components/Countdown.vue'
 import { useMarketStore } from '@/stores/market'
 import { useThemeStore } from '@/stores/theme'
 import { api, type RateItem, type FundingHistoryPoint } from '@/api/http'
+
+echarts.use([LineChart, GridComponent, TooltipComponent, CanvasRenderer])
 
 const marketStore = useMarketStore()
 const themeStore = useThemeStore()
@@ -19,7 +28,7 @@ const activeSymbol = ref<string>('')
 const historyLoading = ref<boolean>(false)
 const historyPoints = ref<FundingHistoryPoint[]>([])
 const chartEl = ref<HTMLDivElement | null>(null)
-let chart: echarts.ECharts | null = null
+let chart: EChartsType | null = null
 let refreshTimer: number | null = null
 
 function rateClass(rate: number): string {
@@ -46,14 +55,14 @@ function formatTimeLabel(ts: number): string {
   return `${m}-${day} ${hh}:${mm}`
 }
 
-function buildOption(): echarts.EChartsOption {
+function buildOption(): EChartsCoreOption {
   const isDark = themeStore.theme === 'dark'
   const textColor = isDark ? '#e6edff' : '#16203a'
   const splitLineColor = isDark ? 'rgba(255,255,255,.08)' : 'rgba(0,0,0,.08)'
 
-  const sorted = [...historyPoints.value].sort((a, b) => a.funding_time - b.funding_time)
-  const xData = sorted.map((p) => formatTimeLabel(p.funding_time))
-  const yData = sorted.map((p) => p.funding_rate)
+  const sorted = [...historyPoints.value].sort((a, b) => a.ts - b.ts)
+  const xData = sorted.map((p) => formatTimeLabel(p.ts))
+  const yData = sorted.map((p) => p.rate)
 
   return {
     backgroundColor: 'transparent',
@@ -67,7 +76,7 @@ function buildOption(): echarts.EChartsOption {
       textStyle: {
         color: textColor,
       },
-      valueFormatter: (val) => (typeof val === 'number' ? `${val.toFixed(4)}%` : String(val ?? '')),
+      valueFormatter: (val: unknown) => (typeof val === 'number' ? `${val.toFixed(4)}%` : String(val ?? '')),
     },
     grid: {
       left: 56,
@@ -146,10 +155,9 @@ async function openDrawer(symbol: string): Promise<void> {
   if (!drawerOpen.value) return
   await nextTick()
   if (!chartEl.value) return
-  if (!chart) {
-    chart = echarts.init(chartEl.value)
-  }
-  chart.setOption(buildOption(), true)
+  const instance = chart ?? echarts.init(chartEl.value)
+  chart = instance
+  instance.setOption(buildOption(), true)
 }
 
 function onDrawerClosed(): void {

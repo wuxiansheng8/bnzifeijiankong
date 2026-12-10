@@ -98,16 +98,35 @@ export interface OkResponse {
   message?: string;
 }
 
+export interface MarketStatusPayload {
+  funding_ws: string;
+  stale: boolean;
+}
+
 export interface OverviewResponse {
-  rates: RateItem[];
-  updated_at?: number;
-  [key: string]: unknown;
+  triggered: RateItem[];
+  byInterval: Record<string, RateItem[]>;
+  status: MarketStatusPayload;
+}
+
+export interface AccountView {
+  id: string;
+  label: string;
+  last_sync_at: number | null;
+  total_margin_balance: number;
+  available_balance: number;
+  total_unrealized_profit: number;
+  positions: PositionItem[];
+}
+
+export interface PositionsResponse {
+  updated_at: number;
+  accounts: AccountView[];
 }
 
 export interface FundingHistoryPoint {
-  funding_time: number;
-  funding_rate: number;
-  mark_price?: number;
+  ts: number;
+  rate: number;
 }
 
 const http = axios.create({
@@ -140,7 +159,7 @@ export const api = {
 
   async changePassword(oldP: string, newP: string): Promise<OkResponse> {
     return http
-      .post<OkResponse>('/auth/change-password', { old_password: oldP, new_password: newP })
+      .post<OkResponse>('/auth/password', { old_password: oldP, new_password: newP })
       .then((r) => r.data);
   },
 
@@ -152,16 +171,16 @@ export const api = {
     return http.get<{ status: string; [key: string]: unknown }>('/health').then((r) => r.data);
   },
 
-  async ready(): Promise<{ ready: boolean; [key: string]: unknown }> {
-    return http.get<{ ready: boolean; [key: string]: unknown }>('/ready').then((r) => r.data);
+  async ready(): Promise<{ status: string; market_ws?: string; [key: string]: unknown }> {
+    return http.get<{ status: string; market_ws?: string; [key: string]: unknown }>('/ready').then((r) => r.data);
   },
 
   async overview(): Promise<OverviewResponse> {
     return http.get<OverviewResponse>('/overview').then((r) => r.data);
   },
 
-  async positions(): Promise<{ items: PositionItem[]; [key: string]: unknown }> {
-    return http.get<{ items: PositionItem[]; [key: string]: unknown }>('/positions').then((r) => r.data);
+  async positions(): Promise<PositionsResponse> {
+    return http.get<PositionsResponse>('/positions').then((r) => r.data);
   },
 
   async trades(accountId?: string, limit?: number): Promise<{ items: TradeItem[]; [key: string]: unknown }> {
@@ -177,7 +196,7 @@ export const api = {
     hours: number,
   ): Promise<{ symbol: string; items: FundingHistoryPoint[]; [key: string]: unknown }> {
     return http
-      .get<{ symbol: string; items: FundingHistoryPoint[]; [key: string]: unknown }>('/funding-history', {
+      .get<{ symbol: string; items: FundingHistoryPoint[]; [key: string]: unknown }>('/funding/history', {
         params: { symbol, hours },
       })
       .then((r) => r.data);

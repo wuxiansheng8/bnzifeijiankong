@@ -1,16 +1,9 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { api } from '@/api/http'
-import type { PositionItem } from '@/api/http'
+import type { AccountView } from '@/api/http'
 
-export interface AccountView {
-  id: string
-  label: string
-  total_margin_balance: number
-  available_balance: number
-  total_unrealized_profit: number
-  positions: PositionItem[]
-}
+export type { AccountView }
 
 export const usePositionsStore = defineStore('positions', () => {
   const updatedAt = ref<number>(0)
@@ -18,12 +11,13 @@ export const usePositionsStore = defineStore('positions', () => {
 
   function apply(msg: { updated_at: number; accounts: unknown[] }): void {
     updatedAt.value = msg.updated_at
-    accounts.value = msg.accounts as AccountView[]
+    accounts.value = (msg.accounts ?? []) as AccountView[]
   }
 
   async function fetchPositions(): Promise<void> {
     const res = await api.positions()
-    apply(res as unknown as { updated_at: number; accounts: unknown[] })
+    updatedAt.value = res.updated_at ?? 0
+    accounts.value = res.accounts ?? []
   }
 
   const totalEquity = computed<number>(() =>

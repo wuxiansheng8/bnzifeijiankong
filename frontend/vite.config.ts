@@ -35,7 +35,6 @@ export default defineConfig({
         manualChunks: {
           'vendor-vue': ['vue', 'vue-router', 'pinia'],
           'vendor-naive': ['naive-ui'],
-          'vendor-echarts': ['echarts']
         }
       }
     }
