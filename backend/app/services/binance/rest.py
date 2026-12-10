@@ -1,0 +1,134 @@
+import httpx
+import hashlib
+import hmac
+import time
+from typing import Dict, Any, Optional
+from loguru import logger
+
+
+class BinanceRESTClient:
+    """
+    Async HTTP client for Binance Futures API with signature support.
+    Monitors X-MBX-USED-WEIGHT-1M and handles clock alignment.
+    """
+    
+    BASE_URL = "https://fapi.binance.com"
+    SAPI_URL = "https://api.binance.com"
+    
+    def __init__(self, api_key: str = None, api_secret: str = None):
+        self.api_key = api_key
+        self.api_secret = api_secret
+        self.client = httpx.AsyncClient(timeout=10.0)
+        self.server_time_offset = 0  # milliseconds
+    
+    async def align_clock(self):
+        """
+        Align local clock with Binance server time.
+        Warn if offset > 1000ms and auto-compensate in signatures.
+        """
+        try:
+            response = await self.client.get(f"{self.BASE_URL}/fapi/v1/time")
+            response.raise_for_status()
+            data = response.json()
+            
+            server_time = data["serverTime"]
+            local_time = int(time.time() * 1000)
+            self.server_time_offset = server_time - local_time
+            
+            if abs(self.server_time_offset) > 1000:
+                logger.warning(f"Clock offset: {self.server_time_offset}ms (>1s), auto-compensating")
+            else:
+                logger.info(f"Clock aligned, offset: {self.server_time_offset}ms")
+        
+        except Exception as e:
+            logger.error(f"Failed to align clock: {e}")
+    
+    def _sign(self, params: dict) -> dict:
+        """Generate signed parameters with timestamp"""
+        # Add timestamp with offset compensation
+        params["timestamp"] = int(time.time() * 1000) + self.server_time_offset
+        
+        # Build query string
+        query_string = "&".join(f"{k}={v}" for k, v in params.items())
+        
+        # Generate signature
+        signature = hmac.new(
+            self.api_secret.encode(),
+            query_string.encode(),
+            hashlib.sha256
+        ).hexdigest()
+        
+        params["signature"] = signature
+        return params
+    
+    async def _request(self, method: str, url: str, params: dict = None,
+                      signed: bool = False, sapi: bool = False) -> dict:
+        """
+        Make HTTP request with optional signature.
+        Monitor X-MBX-USED-WEIGHT-1M header.
+        """
+        params = params or {}
+        
+        headers = {}
+        if self.api_key:
+            headers["X-MBX-APIKEY"] = self.api_key
+        
+        if signed:
+            params = self._sign(params)
+        
+        base_url = self.SAPI_URL if sapi else self.BASE_URL
+        full_url = f"{base_url}{url}"
+        
+        response = await self.client.request(method, full_url, params=params, headers=headers)
+        
+        # Monitor weight usage (warn only, no auto-throttling per lead directive)
+        weight_used = response.headers.get("X-MBX-USED-WEIGHT-1M")
+        if weight_used and int(weight_used) > 1800:
+            logger.warning(f"High API weight usage: {weight_used}/2400 (warning only, no auto-throttling)")
+        
+        response.raise_for_status()
+        return response.json()
+    
+    async def get(self, url: str, params: dict = None, signed: bool = False,
+                  sapi: bool = False) -> dict:
+        """GET request"""
+        return await self._request("GET", url, params, signed, sapi)
+    
+    # Specific endpoints
+    
+    async def get_exchange_info(self) -> dict:
+        """Get exchange info (USDT perpetual contracts)"""
+        return await self.get("/fapi/v1/exchangeInfo")
+    
+    async def get_funding_info(self) -> dict:
+        """Get funding info (adjusted contracts only)"""
+        return await self.get("/fapi/v1/fundingInfo")
+    
+    async def get_premium_index(self) -> list:
+        """Get all premium index (funding rates)"""
+        return await self.get("/fapi/v1/premiumIndex")
+    
+    async def get_position_risk(self) -> list:
+        """Get position risk (requires signature)"""
+        return await self.get("/fapi/v3/positionRisk", signed=True)
+    
+    async def get_account(self) -> dict:
+        """Get account information (requires signature)"""
+        return await self.get("/fapi/v3/account", signed=True)
+    
+    async def get_user_trades(self, symbol: str, start_time: int = None,
+                             limit: int = 50) -> list:
+        """Get account trade history (requires signature)"""
+        params = {"symbol": symbol, "limit": limit}
+        if start_time:
+            params["startTime"] = start_time
+        
+        return await self.get("/fapi/v1/userTrades", params, signed=True)
+    
+    async def get_api_restrictions(self) -> dict:
+        """Get API key restrictions (SAPI endpoint)"""
+        return await self.get("/sapi/v1/account/apiRestrictions", signed=True, sapi=True)
+    
+    async def close(self):
+        """Close HTTP client"""
+        await self.client.aclose()

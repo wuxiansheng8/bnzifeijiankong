@@ -1,0 +1,924 @@
+<template>
+  <div class="settings-page">
+    <div class="settings-stack">
+      <!-- ① 币安 API 多账户 -->
+      <GlassCard title="币安 API 多账户">
+        <template #extra>
+          <n-button type="primary" size="small" @click="openCreateModal">
+            + 添加账户
+          </n-button>
+        </template>
+
+        <n-data-table
+          :columns="accountColumns"
+          :data="accounts"
+          :loading="accountsLoading"
+          :bordered="false"
+          :row-key="(row: AccountItem) => row.id"
+          size="small"
+          class="accounts-table"
+        />
+      </GlassCard>
+
+      <!-- ② 告警阈值 -->
+      <GlassCard title="告警阈值">
+        <n-form label-placement="left" label-width="130" class="settings-form">
+          <n-form-item label="负费率阈值">
+            <n-input-number
+              v-model:value="settingsForm.neg_threshold"
+              :step="0.1"
+              :precision="2"
+              class="threshold-input"
+              placeholder="默认 -2"
+            >
+              <template #suffix>%</template>
+            </n-input-number>
+          </n-form-item>
+
+          <n-form-item label="正费率阈值">
+            <div class="field-with-hint">
+              <n-input-number
+                v-model:value="settingsForm.pos_threshold"
+                :step="0.1"
+                :precision="2"
+                clearable
+                class="threshold-input"
+                placeholder="留空表示关闭"
+              >
+                <template #suffix>%</template>
+              </n-input-number>
+              <span class="muted-hint">留空表示关闭正费率告警</span>
+            </div>
+          </n-form-item>
+        </n-form>
+        <div class="muted-note">
+          按各交易对自身结算周期（1h/4h/8h）冷却，每个周期只报 1 次
+        </div>
+      </GlassCard>
+
+      <!-- ③ Telegram -->
+      <GlassCard title="Telegram">
+        <template #extra>
+          <n-button
+            size="small"
+            secondary
+            :loading="testingTelegram"
+            @click="handleTestTelegram"
+          >
+            检测
+          </n-button>
+        </template>
+
+        <n-form label-placement="left" label-width="130" class="settings-form">
+          <n-form-item label="启用通知">
+            <n-switch v-model:value="settingsForm.tg_enabled" />
+          </n-form-item>
+
+          <n-form-item label="Bot Token">
+            <n-input
+              v-model:value="settingsForm.tg_bot_token"
+              type="password"
+              show-password-on="click"
+              placeholder="已保存则留空表示不修改"
+              autocomplete="new-password"
+            />
+          </n-form-item>
+
+          <n-form-item label="Chat ID">
+            <n-input
+              v-model:value="settingsForm.tg_chat_id"
+              placeholder="例如 -1001234567890"
+            />
+          </n-form-item>
+        </n-form>
+      </GlassCard>
+
+      <!-- ④ FlashDuty 电话告警 -->
+      <GlassCard title="FlashDuty 电话告警">
+        <template #extra>
+          <n-button
+            size="small"
+            secondary
+            :loading="testingFlashduty"
+            @click="handleTestFlashduty"
+          >
+            检测
+          </n-button>
+        </template>
+
+        <n-form label-placement="left" label-width="130" class="settings-form">
+          <n-form-item label="启用电话告警">
+            <n-switch v-model:value="settingsForm.flashduty_enabled" />
+          </n-form-item>
+
+          <n-form-item label="Integration Key">
+            <n-input
+              :value="settingsForm.flashduty_integration_key"
+              type="password"
+              show-password-on="click"
+              placeholder="已保存则留空表示不修改，支持粘贴完整 URL 自动提取"
+              autocomplete="new-password"
+              @update:value="handleFlashdutyKeyInput"
+            />
+          </n-form-item>
+        </n-form>
+        <div class="muted-note">
+          本系统只推送告警事件，电话由 FlashDuty 平台分派策略触发；触发后 20 秒自动补发 Ok 关灯
+        </div>
+      </GlassCard>
+
+      <!-- ⑤ 免打扰 -->
+      <GlassCard title="免打扰">
+        <n-form label-placement="left" label-width="130" class="settings-form">
+          <n-form-item label="启用免打扰">
+            <n-switch v-model:value="settingsForm.dnd_enabled" />
+          </n-form-item>
+
+          <n-form-item label="开始时间">
+            <n-time-picker
+              v-model:formatted-value="settingsForm.dnd_start"
+              format="HH:mm"
+              value-format="HH:mm"
+              clearable
+            />
+          </n-form-item>
+
+          <n-form-item label="结束时间">
+            <n-time-picker
+              v-model:formatted-value="settingsForm.dnd_end"
+              format="HH:mm"
+              value-format="HH:mm"
+              clearable
+            />
+          </n-form-item>
+        </n-form>
+
+        <n-alert type="info" :show-icon="true" class="dnd-alert">
+          免打扰期间仅静音 FlashDuty 电话，Telegram 照常发送；该行为固定，不提供开关
+        </n-alert>
+      </GlassCard>
+    </div>
+
+    <!-- 底部固定保存栏 -->
+    <div class="save-bar glass">
+      <span class="save-bar-tip">修改后请点击右侧按钮保存全局配置</span>
+      <n-button
+        type="primary"
+        :loading="savingSettings"
+        :disabled="loadingSettings"
+        @click="handleSaveSettings"
+      >
+        保存设置
+      </n-button>
+    </div>
+
+    <!-- 添加 / 编辑币安账户弹窗 -->
+    <n-modal
+      v-model:show="accountModalVisible"
+      preset="card"
+      :title="editingAccount ? '编辑币安账户' : '添加币安账户'"
+      class="account-modal"
+      :mask-closable="false"
+    >
+      <n-form label-placement="left" label-width="100">
+        <n-form-item label="备注" required>
+          <n-input
+            v-model:value="accountForm.label"
+            placeholder="例如：主账户 / 资金费率套利"
+          />
+        </n-form-item>
+
+        <n-form-item label="API Key" :required="!editingAccount">
+          <n-input
+            v-model:value="accountForm.api_key"
+            :placeholder="editingAccount ? '留空表示不修改' : '请输入币安 API Key'"
+          />
+        </n-form-item>
+
+        <n-form-item label="API Secret" :required="!editingAccount">
+          <n-input
+            v-model:value="accountForm.api_secret"
+            type="password"
+            show-password-on="click"
+            autocomplete="new-password"
+            :placeholder="editingAccount ? '留空表示不修改' : '请输入币安 API Secret'"
+          />
+        </n-form-item>
+      </n-form>
+
+      <div v-if="permissionAlerts.length > 0" class="permission-alerts">
+        <n-alert
+          v-for="(item, idx) in permissionAlerts"
+          :key="idx"
+          :type="item.type"
+          :show-icon="true"
+        >
+          {{ item.text }}
+        </n-alert>
+      </div>
+
+      <template #footer>
+        <div class="modal-footer">
+          <n-button
+            secondary
+            :loading="testingAccount"
+            @click="handleTestAccount"
+          >
+            检测
+          </n-button>
+          <n-space :size="10">
+            <n-button @click="accountModalVisible = false">取消</n-button>
+            <n-button
+              type="primary"
+              :loading="savingAccount"
+              :disabled="isAccountSaveDisabled"
+              @click="handleSaveAccount"
+            >
+              保存
+            </n-button>
+          </n-space>
+        </div>
+      </template>
+    </n-modal>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, h, onMounted, reactive, ref } from 'vue';
+import {
+  NAlert,
+  NButton,
+  NDataTable,
+  NForm,
+  NFormItem,
+  NInput,
+  NInputNumber,
+  NModal,
+  NSpace,
+  NSwitch,
+  NTag,
+  NTimePicker,
+  NTooltip,
+  useDialog,
+  useMessage,
+  type DataTableColumns,
+} from 'naive-ui';
+import GlassCard from '@/components/GlassCard.vue';
+import {
+  api,
+  type AccountItem,
+  type AccountUpdatePayload,
+  type PermissionsResult,
+} from '@/api/http';
+
+interface SettingsFormState {
+  neg_threshold: number;
+  pos_threshold: number | null;
+  tg_enabled: boolean;
+  tg_bot_token: string;
+  tg_chat_id: string;
+  flashduty_enabled: boolean;
+  flashduty_integration_key: string;
+  dnd_enabled: boolean;
+  dnd_start: string | null;
+  dnd_end: string | null;
+}
+
+interface AccountFormState {
+  label: string;
+  api_key: string;
+  api_secret: string;
+} 
+
+interface PermissionAlertItem {
+  type: 'error' | 'warning' | 'success';
+  text: string;
+}
+
+const message = useMessage();
+const dialog = useDialog();
+
+const loadingSettings = ref(false);
+const savingSettings = ref(false);
+const testingTelegram = ref(false);
+const testingFlashduty = ref(false);
+
+const accounts = ref<AccountItem[]>([]);
+const accountsLoading = ref(false);
+const togglingAccountId = ref<string | null>(null);
+
+const accountModalVisible = ref(false);
+const editingAccount = ref<AccountItem | null>(null);
+const testingAccount = ref(false);
+const savingAccount = ref(false);
+const testResult = ref<PermissionsResult | null>(null);
+
+const settingsForm = reactive<SettingsFormState>({
+  neg_threshold: -2,
+  pos_threshold: null,
+  tg_enabled: false,
+  tg_bot_token: '',
+  tg_chat_id: '',
+  flashduty_enabled: false,
+  flashduty_integration_key: '',
+  dnd_enabled: false,
+  dnd_start: '23:00',
+  dnd_end: '08:00',
+});
+
+const accountForm = reactive<AccountFormState>({
+  label: '',
+  api_key: '',
+  api_secret: '',
+});
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === 'object' && err !== null) {
+    const maybeErr = err as {
+      response?: { data?: { detail?: unknown; message?: unknown } };
+      message?: unknown;
+    };
+    const detail = maybeErr.response?.data?.detail;
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail;
+    }
+    const respMsg = maybeErr.response?.data?.message;
+    if (typeof respMsg === 'string' && respMsg.trim()) {
+      return respMsg;
+    }
+    if (typeof maybeErr.message === 'string' && maybeErr.message.trim()) {
+      return maybeErr.message;
+    }
+  }
+  return fallback;
+}
+
+function asBoolean(val: unknown, fallback = false): boolean {
+  return typeof val === 'boolean' ? val : fallback;
+}
+
+function asNumber(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function asNullableNumber(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
+function asString(val: unknown, fallback = ''): string {
+  return typeof val === 'string' ? val : fallback;
+}
+
+function asNullableString(val: unknown): string | null {
+  return typeof val === 'string' && val.trim() !== '' ? val : null;
+}
+
+function formatTimestamp(ts: number | null): string {
+  if (!ts) return '—';
+  const ms = ts > 1e12 ? ts : ts * 1000;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function parsePermissions(raw: string | null): Partial<PermissionsResult> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === 'object' && parsed !== null) {
+      return parsed as Partial<PermissionsResult>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getPermissionBadge(raw: string | null): {
+  type: 'default' | 'success' | 'warning' | 'error';
+  label: string;
+  tooltip: string;
+} {
+  const parsed = parsePermissions(raw);
+  if (!parsed) {
+    return {
+      type: 'default',
+      label: '未检测',
+      tooltip: '尚未执行权限检测',
+    };
+  }
+
+  const parts: string[] = [];
+  if (parsed.enableReading !== undefined) {
+    parts.push(`查询:${parsed.enableReading ? '开' : '关'}`);
+  }
+  if (parsed.enableFutures !== undefined) {
+    parts.push(`合约:${parsed.enableFutures ? '开' : '关'}`);
+  }
+  if (parsed.enableWithdrawals !== undefined) {
+    parts.push(`提现:${parsed.enableWithdrawals ? '开' : '关'}`);
+  }
+  if (parsed.enableSpotAndMarginTrading !== undefined) {
+    parts.push(`现货:${parsed.enableSpotAndMarginTrading ? '开' : '关'}`);
+  }
+  if (parsed.ipRestrict !== undefined) {
+    parts.push(`IP白名单:${parsed.ipRestrict ? '是' : '否'}`);
+  }
+  const tooltip = parts.join(' | ') || '已检测';
+
+  if (
+    parsed.enableWithdrawals === true ||
+    parsed.enableReading === false ||
+    parsed.enableFutures === false
+  ) {
+    return { type: 'error', label: '已检测 · 异常', tooltip };
+  }
+  if (parsed.enableSpotAndMarginTrading === true || parsed.ipRestrict === false) {
+    return { type: 'warning', label: '已检测 · 警告', tooltip };
+  }
+  return { type: 'success', label: '已检测 · 安全', tooltip };
+}
+
+const permissionAlerts = computed<PermissionAlertItem[]>(() => {
+  const res = testResult.value;
+  if (!res) return [];
+
+  const alerts: PermissionAlertItem[] = [];
+  if (res.enableReading === false) {
+    alerts.push({ type: 'error', text: '缺少查询权限，无法工作' });
+  }
+  if (res.enableFutures === false) {
+    alerts.push({ type: 'error', text: '缺少合约权限，读不到持仓（-2015）' });
+  }
+  if (res.enableWithdrawals === true) {
+    alerts.push({ type: 'error', text: '检测到提现权限开启，禁止保存！' });
+  }
+  if (res.enableFutures === true) {
+    alerts.push({
+      type: 'warning',
+      text: '合约权限已开启（查询持仓必需），请确认仅只读用途、已关闭提现、已绑定 IP 白名单',
+    });
+  }
+  if (res.enableSpotAndMarginTrading === true) {
+    alerts.push({ type: 'warning', text: '建议关闭现货/杠杆交易权限' });
+  }
+  if (res.ipRestrict === false) {
+    alerts.push({ type: 'warning', text: '建议绑定 IP 白名单' });
+  }
+
+  const isAllSafe =
+    res.enableReading === true &&
+    res.enableFutures === true &&
+    res.enableWithdrawals === false &&
+    res.enableSpotAndMarginTrading === false &&
+    res.ipRestrict === true;
+
+  if (isAllSafe) {
+    alerts.push({ type: 'success', text: '检测通过' });
+  }
+
+  return alerts;
+});
+
+const isAccountSaveDisabled = computed<boolean>(() => {
+  return savingAccount.value || testResult.value?.enableWithdrawals === true;
+});
+
+const accountColumns: DataTableColumns<AccountItem> = [
+  {
+    title: '备注',
+    key: 'label',
+    minWidth: 120,
+    ellipsis: { tooltip: true },
+  },
+  {
+    title: 'Key',
+    key: 'api_key_mask',
+    minWidth: 140,
+    render(row) {
+      return h('span', { class: 'mono-text' }, row.api_key_mask);
+    },
+  },
+  {
+    title: '权限',
+    key: 'permissions',
+    minWidth: 130,
+    render(row) {
+      const badge = getPermissionBadge(row.permissions);
+      return h(
+        NTooltip,
+        { trigger: 'hover' },
+        {
+          trigger: () =>
+            h(
+              NTag,
+              { type: badge.type, size: 'small', bordered: false },
+              { default: () => badge.label },
+            ),
+          default: () => badge.tooltip,
+        },
+      );
+    },
+  },
+  {
+    title: '最近同步',
+    key: 'last_sync_at',
+    minWidth: 170,
+    render(row) {
+      const timeText = formatTimestamp(row.last_sync_at);
+      if (row.last_error) {
+        return h('div', { class: 'sync-cell' }, [
+          h('span', timeText),
+          h(
+            NTooltip,
+            { trigger: 'hover' },
+            {
+              trigger: () =>
+                h(
+                  NTag,
+                  { type: 'error', size: 'tiny', bordered: false },
+                  { default: () => '同步异常' },
+                ),
+              default: () => row.last_error ?? '',
+            },
+          ),
+        ]);
+      }
+      return h('span', timeText);
+    },
+  },
+  {
+    title: '启用',
+    key: 'enabled',
+    width: 80,
+    render(row) {
+      return h(NSwitch, {
+        value: row.enabled,
+        size: 'small',
+        loading: togglingAccountId.value === row.id,
+        onUpdateValue: (val: boolean) => {
+          void handleToggleAccount(row, val);
+        },
+      });
+    },
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 130,
+    render(row) {
+      return h(
+        NSpace,
+        { size: 4 },
+        {
+          default: () => [
+            h(
+              NButton,
+              {
+                size: 'small',
+                quaternary: true,
+                onClick: () => openEditModal(row),
+              },
+              { default: () => '编辑' },
+            ),
+            h(
+              NButton,
+              {
+                size: 'small',
+                quaternary: true,
+                type: 'error',
+                onClick: () => handleDeleteAccount(row),
+              },
+              { default: () => '删除' },
+            ),
+          ],
+        },
+      );
+    },
+  },
+];
+
+async function fetchAccounts(): Promise<void> {
+  accountsLoading.value = true;
+  try {
+    const res = await api.accounts();
+    accounts.value = Array.isArray(res.items) ? res.items : [];
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, '获取币安账户列表失败'));
+  } finally {
+    accountsLoading.value = false;
+  }
+}
+
+async function fetchSettings(): Promise<void> {
+  loadingSettings.value = true;
+  try {
+    const data = await api.settings();
+    settingsForm.neg_threshold = asNumber(data.neg_threshold, -2);
+    settingsForm.pos_threshold = asNullableNumber(data.pos_threshold);
+    settingsForm.tg_enabled = asBoolean(data.tg_enabled, false);
+    settingsForm.tg_bot_token = '';
+    settingsForm.tg_chat_id = asString(data.tg_chat_id, '');
+    settingsForm.flashduty_enabled = asBoolean(data.flashduty_enabled, false);
+    settingsForm.flashduty_integration_key = '';
+    settingsForm.dnd_enabled = asBoolean(data.dnd_enabled, false);
+    settingsForm.dnd_start = asNullableString(data.dnd_start) ?? '23:00';
+    settingsForm.dnd_end = asNullableString(data.dnd_end) ?? '08:00';
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, '加载设置失败'));
+  } finally {
+    loadingSettings.value = false;
+  }
+}
+
+function openCreateModal(): void {
+  editingAccount.value = null;
+  accountForm.label = '';
+  accountForm.api_key = '';
+  accountForm.api_secret = '';
+  testResult.value = null;
+  accountModalVisible.value = true;
+}
+
+function openEditModal(row: AccountItem): void {
+  editingAccount.value = row;
+  accountForm.label = row.label;
+  accountForm.api_key = '';
+  accountForm.api_secret = '';
+  testResult.value = null;
+  accountModalVisible.value = true;
+}
+
+async function handleTestAccount(): Promise<void> {
+  const key = accountForm.api_key.trim();
+  const secret = accountForm.api_secret.trim();
+  if (!key || !secret) {
+    message.warning('请填写 API Key 和 API Secret 后再检测');
+    return;
+  }
+  testingAccount.value = true;
+  try {
+    testResult.value = await api.testAccount(key, secret);
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, '检测账户权限失败'));
+  } finally {
+    testingAccount.value = false;
+  }
+}
+
+async function handleSaveAccount(): Promise<void> {
+  const label = accountForm.label.trim();
+  const key = accountForm.api_key.trim();
+  const secret = accountForm.api_secret.trim();
+
+  if (!label) {
+    message.warning('请填写账户备注');
+    return;
+  }
+  if (!editingAccount.value && (!key || !secret)) {
+    message.warning('请填写 API Key 和 API Secret');
+    return;
+  }
+  if (testResult.value?.enableWithdrawals === true) {
+    message.error('检测到提现权限开启，禁止保存！');
+    return;
+  }
+
+  savingAccount.value = true;
+  try {
+    if (editingAccount.value) {
+      const payload: AccountUpdatePayload = { label };
+      if (key) payload.api_key = key;
+      if (secret) payload.api_secret = secret;
+      await api.updateAccount(editingAccount.value.id, payload);
+      message.success('账户已更新');
+    } else {
+      await api.createAccount({
+        label,
+        api_key: key,
+        api_secret: secret,
+      });
+      message.success('账户已添加');
+    }
+    accountModalVisible.value = false;
+    await fetchAccounts();
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, '保存账户失败'));
+  } finally {
+    savingAccount.value = false;
+  }
+}
+
+async function handleToggleAccount(row: AccountItem, enabled: boolean): Promise<void> {
+  togglingAccountId.value = row.id;
+  try {
+    const updated = await api.updateAccount(row.id, { enabled });
+    const idx = accounts.value.findIndex((item) => item.id === row.id);
+    if (idx !== -1) {
+      accounts.value[idx] = updated;
+    }
+    message.success(enabled ? '账户已启用' : '账户已停用');
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, '更新账户状态失败'));
+  } finally {
+    togglingAccountId.value = null;
+  }
+}
+
+function handleDeleteAccount(row: AccountItem): void {
+  dialog.warning({
+    title: '确认删除账户',
+    content: `确定要删除币安账户「${row.label}」（${row.api_key_mask}）吗？此操作不可撤销。`,
+    positiveText: '删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await api.deleteAccount(row.id);
+        message.success('账户已删除');
+        await fetchAccounts();
+      } catch (err: unknown) {
+        message.error(getErrorMessage(err, '删除账户失败'));
+      }
+    },
+  });
+}
+
+function handleFlashdutyKeyInput(val: string): void {
+  const match = val.match(/integration_key=([^&]+)/);
+  if (match && match[1]) {
+    settingsForm.flashduty_integration_key = match[1].trim();
+    message.info('已从 URL 中自动提取 Integration Key');
+  } else {
+    settingsForm.flashduty_integration_key = val;
+  }
+}
+
+async function handleTestTelegram(): Promise<void> {
+  testingTelegram.value = true;
+  try {
+    const res = await api.testTelegram();
+    if (res.ok) {
+      message.success(res.message || 'Telegram 测试消息发送成功');
+    } else {
+      message.error(res.message || 'Telegram 测试失败');
+    }
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, 'Telegram 测试失败'));
+  } finally {
+    testingTelegram.value = false;
+  }
+}
+
+async function handleTestFlashduty(): Promise<void> {
+  testingFlashduty.value = true;
+  try {
+    const res = await api.testFlashduty();
+    if (res.ok) {
+      message.success(res.message || 'FlashDuty 测试告警推送成功');
+    } else {
+      message.error(res.message || 'FlashDuty 测试失败');
+    }
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, 'FlashDuty 测试失败'));
+  } finally {
+    testingFlashduty.value = false;
+  }
+}
+
+async function handleSaveSettings(): Promise<void> {
+  savingSettings.value = true;
+  try {
+    const payload: Record<string, unknown> = {
+      neg_threshold: settingsForm.neg_threshold,
+      pos_threshold: settingsForm.pos_threshold,
+      tg_enabled: settingsForm.tg_enabled,
+      tg_chat_id: settingsForm.tg_chat_id.trim(),
+      flashduty_enabled: settingsForm.flashduty_enabled,
+      dnd_enabled: settingsForm.dnd_enabled,
+      dnd_start: settingsForm.dnd_start,
+      dnd_end: settingsForm.dnd_end,
+    };
+
+    const tgToken = settingsForm.tg_bot_token.trim();
+    if (tgToken !== '') {
+      payload.tg_bot_token = tgToken;
+    }
+
+    const flashdutyKey = settingsForm.flashduty_integration_key.trim();
+    if (flashdutyKey !== '') {
+      payload.flashduty_integration_key = flashdutyKey;
+    }
+
+    await api.updateSettings(payload);
+    settingsForm.tg_bot_token = '';
+    settingsForm.flashduty_integration_key = '';
+    message.success('设置已保存');
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, '保存设置失败'));
+  } finally {
+    savingSettings.value = false;
+  }
+}
+
+onMounted(() => {
+  void fetchAccounts();
+  void fetchSettings();
+});
+</script>
+
+<style scoped>
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-bottom: 84px;
+}
+
+.settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.settings-form {
+  max-width: 640px;
+}
+
+.threshold-input {
+  width: 220px;
+}
+
+.field-with-hint {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.muted-hint {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.muted-note {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.dnd-alert {
+  margin-top: 8px;
+}
+
+.accounts-table :deep(.n-data-table-wrapper) {
+  background: transparent;
+}
+
+.mono-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+.sync-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.save-bar {
+  position: sticky;
+  bottom: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 20px;
+}
+
+.save-bar-tip {
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.account-modal {
+  width: min(520px, 92vw);
+}
+
+.permission-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+</style>

@@ -1,0 +1,333 @@
+import sqlite3
+import asyncio
+import os
+from pathlib import Path
+from typing import Callable, Any
+from loguru import logger
+from contextlib import contextmanager
+
+
+# Global write queue for serial writes (prevents "database is locked")
+write_queue: asyncio.Queue = None
+write_connection: sqlite3.Connection = None
+
+
+def get_connection(db_path: str, read_only: bool = True) -> sqlite3.Connection:
+    """
+    Create SQLite connection with WAL mode.
+    Read-only connections are short-lived, write connection is single global.
+    """
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    
+    if not read_only:
+        # Write connection setup
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+    else:
+        # Read connection
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA foreign_keys=ON")
+    
+    return conn
+
+
+@contextmanager
+def get_read_conn(db_path: str):
+    """Context manager for short-lived read connections"""
+    conn = get_connection(db_path, read_only=True)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+async def execute_write(func: Callable, *args, **kwargs) -> Any:
+    """
+    Queue a write operation to the serial write queue.
+    Returns the result of the function.
+    """
+    result_future = asyncio.Future()
+    
+    async def _wrapper():
+        try:
+            result = func(*args, **kwargs)
+            result_future.set_result(result)
+        except Exception as e:
+            result_future.set_exception(e)
+    
+    await write_queue.put(_wrapper)
+    return await result_future
+
+
+async def write_worker():
+    """
+    Background coroutine that processes all writes serially from the queue.
+    This ensures only one write happens at a time (no database locks).
+    """
+    logger.info("Write worker started")
+    
+    while True:
+        try:
+            task = await write_queue.get()
+            await task()
+            write_queue.task_done()
+        except asyncio.CancelledError:
+            logger.info("Write worker shutting down")
+            break
+        except Exception as e:
+            logger.error(f"Write worker error: {e}")
+
+
+def init_schema(conn: sqlite3.Connection, web_user: str, web_pass_hash: str):
+    """
+    Initialize database schema with version management.
+    Idempotent: safe to run multiple times.
+    """
+    
+    # Schema version table
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS schema_version (
+            version INTEGER PRIMARY KEY,
+            applied_at INTEGER NOT NULL,
+            note TEXT
+        )
+    """)
+    
+    # Check current version
+    cursor = conn.execute("SELECT MAX(version) as v FROM schema_version")
+    row = cursor.fetchone()
+    current_version = row[0] if row[0] is not None else 0
+    
+    logger.info(f"Current schema version: {current_version}")
+    
+    # Apply migrations
+    if current_version < 1:
+        logger.info("Applying schema version 1...")
+        
+        # 1. Users table (single row)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                username TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+        """)
+        
+        # 2. Settings table (single row)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                neg_threshold REAL NOT NULL DEFAULT -2.0,
+                pos_threshold REAL,
+                recovery_ratio REAL NOT NULL DEFAULT 0.75,
+                tg_enabled INTEGER NOT NULL DEFAULT 0,
+                tg_bot_token_enc BLOB,
+                tg_bot_token_nonce BLOB,
+                tg_chat_id TEXT,
+                flashduty_enabled INTEGER NOT NULL DEFAULT 0,
+                flashduty_key_enc BLOB,
+                flashduty_key_nonce BLOB,
+                fd_ok_delay_sec INTEGER NOT NULL DEFAULT 20,
+                dnd_enabled INTEGER NOT NULL DEFAULT 0,
+                dnd_start TEXT NOT NULL DEFAULT '00:00',
+                dnd_end TEXT NOT NULL DEFAULT '08:00',
+                sync_interval_sec INTEGER NOT NULL DEFAULT 3,
+                updated_at INTEGER NOT NULL
+            )
+        """)
+        
+        # 3. Accounts table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                api_key_enc BLOB NOT NULL,
+                api_key_nonce BLOB NOT NULL,
+                api_secret_enc BLOB NOT NULL,
+                api_secret_nonce BLOB NOT NULL,
+                api_key_mask TEXT NOT NULL,
+                permissions TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_sync_at INTEGER,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+        """)
+        
+        # 4. Funding history table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS funding_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                rate REAL NOT NULL,
+                interval_hours INTEGER NOT NULL,
+                ts INTEGER NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_fh_sym_ts ON funding_history(symbol, ts DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_fh_ts ON funding_history(ts)")
+        
+        # 5. Alerts table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                rate REAL NOT NULL,
+                interval_hours INTEGER NOT NULL,
+                threshold REAL NOT NULL,
+                kind TEXT NOT NULL,
+                alert_type TEXT NOT NULL,
+                channels TEXT NOT NULL,
+                funding_time INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts(created_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_sym ON alerts(symbol, created_at DESC)")
+        
+        # 6. Alert state table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS alert_state (
+                symbol TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                funding_time INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'breached',
+                fired_at INTEGER NOT NULL,
+                recovered_at INTEGER,
+                last_rate REAL NOT NULL,
+                ok_sent INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (symbol, kind, funding_time)
+            )
+        """)
+        
+        # 7. Position latest table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS position_latest (
+                account_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                position_side TEXT NOT NULL,
+                position_amt REAL NOT NULL,
+                entry_price REAL NOT NULL,
+                mark_price REAL NOT NULL,
+                liquidation_price REAL,
+                unrealized_pnl REAL NOT NULL,
+                leverage REAL NOT NULL,
+                margin_type TEXT NOT NULL,
+                isolated_wallet REAL DEFAULT 0,
+                notional REAL NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (account_id, symbol, position_side),
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            )
+        """)
+        
+        # 8. Account latest table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS account_latest (
+                account_id TEXT PRIMARY KEY,
+                total_wallet_balance REAL NOT NULL,
+                total_unrealized_profit REAL NOT NULL,
+                available_balance REAL NOT NULL,
+                total_margin_balance REAL NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            )
+        """)
+        
+        # 9. Trade history table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS trade_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL,
+                trade_id INTEGER NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                position_side TEXT NOT NULL,
+                price REAL NOT NULL,
+                qty REAL NOT NULL,
+                quote_qty REAL NOT NULL,
+                realized_pnl REAL NOT NULL,
+                commission REAL NOT NULL,
+                trade_time INTEGER NOT NULL,
+                UNIQUE (account_id, trade_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_trade_acc_time ON trade_history(account_id, trade_time DESC)")
+        
+        # Record version
+        import time
+        now = int(time.time() * 1000)
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+            (1, now, "Initial schema")
+        )
+        
+        # §2.3 bullet 6: Idempotent seed for users and settings
+        conn.execute(
+            "INSERT OR IGNORE INTO users (id, username, password_hash, updated_at) VALUES (?, ?, ?, ?)",
+            (1, web_user, web_pass_hash, now)
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (id, updated_at) VALUES (?, ?)",
+            (1, now)
+        )
+        
+        conn.commit()
+        logger.info("Schema version 1 applied successfully")
+        
+        # Assert seed integrity (users table must have exactly 1 row)
+        cursor = conn.execute("SELECT COUNT(*) FROM users")
+        user_count = cursor.fetchone()[0]
+        if user_count != 1:
+            raise RuntimeError(f"Seed integrity check failed: users table has {user_count} rows (expected 1)")
+        
+        logger.info("Seed integrity verified: users table has 1 row")
+
+
+async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
+    """
+    Initialize database and start write worker.
+    Must be called during app startup.
+    """
+    global write_queue, write_connection
+    
+    # Create data directory if needed
+    db_dir = Path(db_path).parent
+    db_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Create write connection
+    write_connection = get_connection(db_path, read_only=False)
+    
+    # Initialize schema
+    init_schema(write_connection, web_user, web_pass_hash)
+    
+    # Verify foreign keys are enabled (bootstrap check per §3.3)
+    cursor = write_connection.execute("PRAGMA foreign_keys")
+    fk_status = cursor.fetchone()[0]
+    if fk_status != 1:
+        logger.error("FATAL: Foreign keys are not enabled! Database integrity at risk.")
+        raise RuntimeError("Foreign keys must be enabled")
+    
+    logger.info("Foreign keys verified: enabled")
+    
+    # Start write queue and worker
+    write_queue = asyncio.Queue()
+    asyncio.create_task(write_worker())
+    
+    logger.info(f"Database initialized at {db_path}")
+
+
+async def shutdown_database():
+    """Shutdown database connections gracefully"""
+    global write_connection
+    
+    if write_connection:
+        write_connection.close()
+        logger.info("Database connection closed")

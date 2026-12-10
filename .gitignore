@@ -1,0 +1,9 @@
+.env
+data/
+logs/
+secrets/
+backups/
+node_modules/
+__pycache__/
+*.pyc
+frontend/dist/

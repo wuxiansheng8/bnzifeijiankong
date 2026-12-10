@@ -1,0 +1,235 @@
+import axios, { type AxiosError } from 'axios';
+
+export interface RateItem {
+  symbol: string;
+  rate: number;
+  mark: number;
+  next_funding_time: number;
+  interval_hours: number;
+}
+
+export interface PositionItem {
+  symbol: string;
+  position_side: string;
+  position_amt: number;
+  entry_price: number;
+  mark_price: number;
+  liquidation_price: number | null;
+  unrealized_pnl: number;
+  leverage: number;
+  margin_type: string;
+  isolated_wallet: number;
+  notional: number;
+}
+
+export interface TradeItem {
+  symbol: string;
+  side: string;
+  position_side: string;
+  price: number;
+  qty: number;
+  quote_qty: number;
+  realized_pnl: number;
+  trade_time: number;
+}
+
+export interface AlertItem {
+  symbol: string;
+  rate: number;
+  alert_type: 'breach_neg' | 'breach_pos' | 'recover';
+  interval_hours: number;
+  created_at: number;
+  channels: Record<string, string>;
+}
+
+export interface LogItem {
+  ts: number;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  module: string;
+  message: string;
+  detail?: string | null;
+}
+
+export interface PermissionsResult {
+  valid: boolean;
+  enableReading: boolean;
+  enableFutures: boolean;
+  enableWithdrawals: boolean;
+  enableSpotAndMarginTrading: boolean;
+  ipRestrict: boolean;
+  messages: string[];
+}
+
+export interface AccountItem {
+  id: string;
+  label: string;
+  api_key_mask: string;
+  permissions: string | null;
+  enabled: boolean;
+  last_sync_at: number | null;
+  last_error: string | null;
+}
+
+export interface LogsQueryParams {
+  level?: string;
+  module?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+  before_ts?: number;
+}
+
+export interface AccountCreatePayload {
+  label: string;
+  api_key: string;
+  api_secret: string;
+  enabled?: boolean;
+}
+
+export interface AccountUpdatePayload {
+  label?: string;
+  api_key?: string;
+  api_secret?: string;
+  enabled?: boolean;
+}
+
+export interface OkResponse {
+  ok: boolean;
+  message?: string;
+}
+
+export interface OverviewResponse {
+  rates: RateItem[];
+  updated_at?: number;
+  [key: string]: unknown;
+}
+
+export interface FundingHistoryPoint {
+  funding_time: number;
+  funding_rate: number;
+  mark_price?: number;
+}
+
+const http = axios.create({
+  baseURL: '/api',
+  timeout: 15000,
+  withCredentials: true,
+});
+
+http.interceptors.response.use(
+  (response) => response,
+  (error: AxiosError) => {
+    if (error.response?.status === 401) {
+      localStorage.removeItem('logged_in');
+      if (location.pathname !== '/login') {
+        location.href = '/login';
+      }
+    }
+    return Promise.reject(error);
+  },
+);
+
+export const api = {
+  async login(username: string, password: string): Promise<OkResponse & { username?: string }> {
+    return http.post<OkResponse & { username?: string }>('/auth/login', { username, password }).then((r) => r.data);
+  },
+
+  async logout(): Promise<OkResponse> {
+    return http.post<OkResponse>('/auth/logout').then((r) => r.data);
+  },
+
+  async changePassword(oldP: string, newP: string): Promise<OkResponse> {
+    return http
+      .post<OkResponse>('/auth/change-password', { old_password: oldP, new_password: newP })
+      .then((r) => r.data);
+  },
+
+  async version(): Promise<{ version: string; [key: string]: unknown }> {
+    return http.get<{ version: string; [key: string]: unknown }>('/version').then((r) => r.data);
+  },
+
+  async health(): Promise<{ status: string; [key: string]: unknown }> {
+    return http.get<{ status: string; [key: string]: unknown }>('/health').then((r) => r.data);
+  },
+
+  async ready(): Promise<{ ready: boolean; [key: string]: unknown }> {
+    return http.get<{ ready: boolean; [key: string]: unknown }>('/ready').then((r) => r.data);
+  },
+
+  async overview(): Promise<OverviewResponse> {
+    return http.get<OverviewResponse>('/overview').then((r) => r.data);
+  },
+
+  async positions(): Promise<{ items: PositionItem[]; [key: string]: unknown }> {
+    return http.get<{ items: PositionItem[]; [key: string]: unknown }>('/positions').then((r) => r.data);
+  },
+
+  async trades(accountId?: string, limit?: number): Promise<{ items: TradeItem[]; [key: string]: unknown }> {
+    return http
+      .get<{ items: TradeItem[]; [key: string]: unknown }>('/trades', {
+        params: { account_id: accountId, limit },
+      })
+      .then((r) => r.data);
+  },
+
+  async fundingHistory(
+    symbol: string,
+    hours: number,
+  ): Promise<{ symbol: string; items: FundingHistoryPoint[]; [key: string]: unknown }> {
+    return http
+      .get<{ symbol: string; items: FundingHistoryPoint[]; [key: string]: unknown }>('/funding-history', {
+        params: { symbol, hours },
+      })
+      .then((r) => r.data);
+  },
+
+  async settings(): Promise<Record<string, unknown>> {
+    return http.get<Record<string, unknown>>('/settings').then((r) => r.data);
+  },
+
+  async updateSettings(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return http.put<Record<string, unknown>>('/settings', payload).then((r) => r.data);
+  },
+
+  async testTelegram(): Promise<OkResponse> {
+    return http.post<OkResponse>('/settings/test-telegram').then((r) => r.data);
+  },
+
+  async testFlashduty(): Promise<OkResponse> {
+    return http.post<OkResponse>('/settings/test-flashduty').then((r) => r.data);
+  },
+
+  async accounts(): Promise<{ items: AccountItem[]; [key: string]: unknown }> {
+    return http.get<{ items: AccountItem[]; [key: string]: unknown }>('/accounts').then((r) => r.data);
+  },
+
+  async createAccount(payload: AccountCreatePayload): Promise<AccountItem> {
+    return http.post<AccountItem>('/accounts', payload).then((r) => r.data);
+  },
+
+  async updateAccount(id: string, payload: AccountUpdatePayload): Promise<AccountItem> {
+    return http.put<AccountItem>(`/accounts/${encodeURIComponent(id)}`, payload).then((r) => r.data);
+  },
+
+  async deleteAccount(id: string): Promise<OkResponse> {
+    return http.delete<OkResponse>(`/accounts/${encodeURIComponent(id)}`).then((r) => r.data);
+  },
+
+  async testAccount(api_key: string, api_secret: string): Promise<PermissionsResult> {
+    return http.post<PermissionsResult>('/accounts/test', { api_key, api_secret }).then((r) => r.data);
+  },
+
+  async alerts(limit?: number, offset?: number): Promise<{ items: AlertItem[]; total?: number }> {
+    return http
+      .get<{ items: AlertItem[]; total?: number }>('/alerts', {
+        params: { limit, offset },
+      })
+      .then((r) => r.data);
+  },
+
+  async logs(params: LogsQueryParams): Promise<{ items: LogItem[]; total?: number }> {
+    return http.get<{ items: LogItem[]; total?: number }>('/logs', { params }).then((r) => r.data);
+  },
+};
+
+export default http;

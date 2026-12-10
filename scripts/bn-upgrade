@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT_FILE="/usr/local/lib/bnzifeijiankong-root"
+if [[ ! -r "$ROOT_FILE" ]]; then echo '找不到已安装项目路径，请重新运行 install.sh。' >&2; exit 1; fi
+IFS= read -r INSTALL_ROOT < "$ROOT_FILE"
+if [[ -z "$INSTALL_ROOT" || ! -f "$INSTALL_ROOT/scripts/upgrade.sh" ]]; then echo '已安装项目路径无效，请重新运行 install.sh。' >&2; exit 1; fi
+exec bash "$INSTALL_ROOT/scripts/upgrade.sh" "$@"

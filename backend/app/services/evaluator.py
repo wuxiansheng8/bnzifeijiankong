@@ -1,0 +1,260 @@
+import asyncio
+import time
+import json
+from typing import Dict, Set
+from loguru import logger
+
+from app.db import get_read_conn
+import app.db as db_module
+from app.config import load_settings
+from app.services.registry import registry
+from app.services.rules import AlertEvaluator
+from app.repository.settings_repo import SettingsRepository
+from app.repository.alerts_repo import AlertsRepository
+from app.services.broadcaster import broadcaster
+
+
+config = load_settings()
+
+
+class AlertEvaluatorService:
+    """
+    Alert evaluator service:
+    - Consume registry snapshots
+    - Call rules.evaluate for breach/recovery
+    - On breach: same transaction write alert_state + alerts + queue notification
+    - On recovery: continuous 2 frames logic + TG only (not FD)
+    """
+    
+    def __init__(self):
+        self.running = False
+        self.evaluator = None
+        self.recovery_counters: Dict[str, int] = {}  # (symbol,kind,funding_time) -> consecutive recovery frames
+        self.notifier_queue = asyncio.Queue()
+    
+    async def run(self):
+        """Main evaluator loop: triggered by market data updates"""
+        self.running = True
+        logger.info("Alert evaluator service started")
+        
+        while self.running:
+            try:
+                await asyncio.sleep(1)  # Check every second
+                
+                # Load current settings
+                with get_read_conn(config.DB_PATH) as conn:
+                    settings = SettingsRepository.get(conn)
+                
+                if not settings:
+                    continue
+                
+                # Initialize evaluator with current settings
+                self.evaluator = AlertEvaluator(settings)
+                
+                # Get all current rates from registry
+                all_rates = registry.get_all()
+                
+                for symbol, rate_data in all_rates.items():
+                    await self.evaluate_symbol(symbol, rate_data, settings)
+            
+            except Exception as e:
+                logger.error(f"Evaluator loop error: {e}")
+    
+    async def evaluate_symbol(self, symbol: str, rate_data: dict, settings: dict):
+        """Evaluate single symbol for breach and recovery"""
+        try:
+            rate = rate_data["rate"]
+            funding_time = rate_data["funding_time"]
+            interval_hours = rate_data.get("interval_hours", 8)
+            
+            # Check breach
+            is_breach, kind, is_dnd = self.evaluator.evaluate_breach(rate)
+            
+            if is_breach and kind:
+                await self.handle_breach(symbol, rate, kind, funding_time, interval_hours, is_dnd, settings)
+            
+            # Check recovery for existing breached states
+            with get_read_conn(config.DB_PATH) as conn:
+                # Check both neg and pos kinds
+                for check_kind in ["neg", "pos"]:
+                    state = AlertsRepository.get_alert_state(conn, symbol, check_kind, funding_time)
+                    
+                    if state and state["status"] == "breached":
+                        is_recovered = self.evaluator.evaluate_recovery(rate, check_kind)
+                        
+                        if is_recovered:
+                            await self.handle_recovery(symbol, rate, check_kind, funding_time, interval_hours, state)
+                        else:
+                            # Reset recovery counter if not recovered
+                            counter_key = f"{symbol}:{check_kind}:{funding_time}"
+                            self.recovery_counters[counter_key] = 0
+        
+        except Exception as e:
+            logger.error(f"Symbol evaluation error {symbol}: {e}")
+    
+    async def handle_breach(self, symbol: str, rate: float, kind: str, 
+                           funding_time: int, interval_hours: int, 
+                           is_dnd: bool, settings: dict):
+        """Handle breach detection"""
+        try:
+            # Check if already breached in this cycle (deduplication)
+            with get_read_conn(config.DB_PATH) as conn:
+                existing = AlertsRepository.get_alert_state(conn, symbol, kind, funding_time)
+            
+            if existing and existing["status"] == "breached":
+                # Already breached and not recovered, skip
+                return
+            
+            # If status='recovered', allow re-breach: update back to breached
+            if existing and existing["status"] == "recovered":
+                logger.info(f"Re-breach after recovery: {symbol} {kind}")
+                # Update existing state back to breached (keep ok_sent unchanged)
+                import app.db as db_module
+                db_module.write_connection.execute("""
+                    UPDATE alert_state
+                    SET status = 'breached', recovered_at = NULL, 
+                        last_rate = ?, updated_at = ?
+                    WHERE symbol = ? AND kind = ? AND funding_time = ?
+                """, (rate, int(time.time() * 1000), symbol, kind, funding_time))
+                db_module.write_connection.commit()
+            
+            # New breach - write to database in same transaction
+            now = int(time.time() * 1000)
+            threshold = settings["neg_threshold"] if kind == "neg" else settings.get("pos_threshold")
+            
+            if threshold is None:
+                return
+            
+            alert_type = f"breach_{kind}"
+            
+            # Determine notification channels
+            channels = {}
+            
+            # Telegram (always if enabled)
+            if settings.get("tg_enabled"):
+                channels["telegram"] = "queued"
+            
+            # FlashDuty (only if enabled and not DND)
+            if settings.get("flashduty_enabled"):
+                if is_dnd:
+                    channels["flashduty"] = "muted_dnd"
+                else:
+                    channels["flashduty"] = "queued"
+            
+            # Write to database in same transaction
+            import app.db as db_module
+            db_module.write_connection.execute("BEGIN IMMEDIATE")
+            try:
+                AlertsRepository.insert_alert_state(
+                    symbol, kind, funding_time, now, rate, auto_commit=False
+                )
+                AlertsRepository.insert_alert(
+                    symbol, rate, interval_hours, threshold, kind,
+                    alert_type, json.dumps(channels), funding_time, now,
+                    auto_commit=False
+                )
+                db_module.write_connection.commit()
+            except Exception as tx_error:
+                db_module.write_connection.rollback()
+                logger.error(f"Transaction failed for {symbol} {kind}: {tx_error}")
+                raise
+            
+            # Queue notification
+            await self.notifier_queue.put({
+                "type": "breach",
+                "symbol": symbol,
+                "rate": rate,
+                "kind": kind,
+                "threshold": threshold,
+                "interval_hours": interval_hours,
+                "funding_time": funding_time,
+                "alert_type": alert_type,
+                "channels": channels,
+                "created_at": now
+            })
+            
+            # Broadcast alert to frontend
+            await broadcaster.broadcast("alert", {
+                "symbol": symbol,
+                "rate": rate,
+                "alert_type": alert_type,
+                "interval_hours": interval_hours,
+                "created_at": now,
+                "channels": channels
+            })
+            
+            logger.info(f"Alert triggered: {symbol} {kind} breach (rate={rate:.4f}%, threshold={threshold:.4f}%)")
+        
+        except Exception as e:
+            logger.error(f"Breach handling error: {e}")
+    
+    async def handle_recovery(self, symbol: str, rate: float, kind: str,
+                             funding_time: int, interval_hours: int, state: dict):
+        """Handle recovery detection (requires 2 consecutive frames)"""
+        try:
+            counter_key = f"{symbol}:{kind}:{funding_time}"
+            
+            # Increment recovery counter
+            current_count = self.recovery_counters.get(counter_key, 0) + 1
+            self.recovery_counters[counter_key] = current_count
+            
+            # Need 2 consecutive frames
+            if current_count < 2:
+                logger.debug(f"Recovery frame {current_count}/2 for {symbol} {kind}")
+                return
+            
+            # Confirmed recovery after 2 frames
+            now = int(time.time() * 1000)
+            
+            # Update alert_state to recovered (don't change ok_sent)
+            AlertsRepository.update_alert_state_recovered(symbol, kind, funding_time, now, rate)
+            
+            # Insert recovery alert record
+            threshold = state["last_rate"]  # Use original threshold
+            channels = {"telegram": "queued"}  # TG only, not FD
+            
+            AlertsRepository.insert_alert(
+                symbol, rate, interval_hours, threshold, kind,
+                "recover", json.dumps(channels), funding_time, now
+            )
+            
+            # Queue TG notification only (not FlashDuty)
+            await self.notifier_queue.put({
+                "type": "recovery",
+                "symbol": symbol,
+                "rate": rate,
+                "kind": kind,
+                "threshold": threshold,
+                "interval_hours": interval_hours,
+                "funding_time": funding_time,
+                "alert_type": "recover",
+                "channels": channels,
+                "created_at": now
+            })
+            
+            # Broadcast to frontend
+            await broadcaster.broadcast("alert", {
+                "symbol": symbol,
+                "rate": rate,
+                "alert_type": "recover",
+                "interval_hours": interval_hours,
+                "created_at": now,
+                "channels": channels
+            })
+            
+            # Reset counter
+            self.recovery_counters[counter_key] = 0
+            
+            logger.info(f"Alert recovered: {symbol} {kind} (rate={rate:.4f}%)")
+        
+        except Exception as e:
+            logger.error(f"Recovery handling error: {e}")
+    
+    async def stop(self):
+        """Stop evaluator service"""
+        self.running = False
+        logger.info("Alert evaluator service stopped")
+
+
+# Global singleton
+evaluator_service = AlertEvaluatorService()
