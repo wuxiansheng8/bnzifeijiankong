@@ -1,5 +1,6 @@
 services:
   app:
+    image: ${APP_IMAGE:-ghcr.io/wuxiansheng8/bnzifeijiankong:latest}
     build:
       context: .
       args:

@@ -1,15 +1,18 @@
 import sqlite3
 import asyncio
 import os
+import threading
 from pathlib import Path
-from typing import Callable, Any
+from typing import Callable, Any, Optional
 from loguru import logger
 from contextlib import contextmanager
 
 
 # Global write queue for serial writes (prevents "database is locked")
-write_queue: asyncio.Queue = None
-write_connection: sqlite3.Connection = None
+write_queue: Optional[asyncio.Queue] = None
+write_connection: Optional[sqlite3.Connection] = None
+write_worker_task: Optional[asyncio.Task] = None
+write_lock = threading.RLock()
 
 
 def get_connection(db_path: str, read_only: bool = True) -> sqlite3.Connection:
@@ -47,16 +50,24 @@ def get_read_conn(db_path: str):
 async def execute_write(func: Callable, *args, **kwargs) -> Any:
     """
     Queue a write operation to the serial write queue.
-    Returns the result of the function.
+    Falls back to locked direct execution if queue is not initialized (e.g. unit tests).
     """
-    result_future = asyncio.Future()
+    if write_queue is None:
+        with write_lock:
+            return func(*args, **kwargs)
+
+    loop = asyncio.get_running_loop()
+    result_future = loop.create_future()
     
     async def _wrapper():
         try:
-            result = func(*args, **kwargs)
-            result_future.set_result(result)
+            with write_lock:
+                result = func(*args, **kwargs)
+            if not result_future.done():
+                result_future.set_result(result)
         except Exception as e:
-            result_future.set_exception(e)
+            if not result_future.done():
+                result_future.set_exception(e)
     
     await write_queue.put(_wrapper)
     return await result_future
@@ -296,7 +307,7 @@ async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
     Initialize database and start write worker.
     Must be called during app startup.
     """
-    global write_queue, write_connection
+    global write_queue, write_connection, write_worker_task
     
     # Create data directory if needed
     db_dir = Path(db_path).parent
@@ -319,15 +330,26 @@ async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
     
     # Start write queue and worker
     write_queue = asyncio.Queue()
-    asyncio.create_task(write_worker())
+    write_worker_task = asyncio.create_task(write_worker())
     
     logger.info(f"Database initialized at {db_path}")
 
 
 async def shutdown_database():
     """Shutdown database connections gracefully"""
-    global write_connection
+    global write_connection, write_queue, write_worker_task
+
+    if write_worker_task and not write_worker_task.done():
+        write_worker_task.cancel()
+        try:
+            await write_worker_task
+        except asyncio.CancelledError:
+            pass
+    write_worker_task = None
+    write_queue = None
     
     if write_connection:
-        write_connection.close()
+        with write_lock:
+            write_connection.close()
+            write_connection = None
         logger.info("Database connection closed")

@@ -4,7 +4,7 @@ from typing import Optional
 import json
 
 from app.config import load_settings
-from app.db import get_read_conn
+from app.db import get_read_conn, execute_write
 from app.api.auth import require_auth
 from app.repository.accounts_repo import AccountsRepository
 from app.security import AESCipher, mask_api_key
@@ -61,7 +61,8 @@ async def create_account(req: AccountCreate, username: str = Depends(require_aut
     api_secret_enc, api_secret_nonce = cipher.encrypt(req.api_secret)
     api_key_mask = mask_api_key(req.api_key)
     
-    account_id = AccountsRepository.create(
+    account_id = await execute_write(
+        AccountsRepository.create,
         label=req.label,
         api_key_enc=api_key_enc,
         api_key_nonce=api_key_nonce,
@@ -101,7 +102,7 @@ async def update_account(
         updates["api_secret_enc"] = api_secret_enc
         updates["api_secret_nonce"] = api_secret_nonce
     
-    success = AccountsRepository.update(account_id, updates)
+    success = await execute_write(AccountsRepository.update, account_id, updates)
     
     if not success:
         raise HTTPException(status_code=404, detail="Account not found")
@@ -112,7 +113,7 @@ async def update_account(
 @router.delete("/accounts/{account_id}")
 async def delete_account(account_id: str, username: str = Depends(require_auth)):
     """Delete account (cascade deletes positions/trades)"""
-    success = AccountsRepository.delete(account_id)
+    success = await execute_write(AccountsRepository.delete, account_id)
     
     if not success:
         raise HTTPException(status_code=404, detail="Account not found")
@@ -197,7 +198,6 @@ async def test_account(req: AccountTestRequest, username: str = Depends(require_
             else:
                 result["errors"].append(f"Permission check failed: {str(e)}")
         
-        await client.close()
         # 契约见开发文档 §8.2：扁平化给前端（valid + 各权限布尔 + messages）
         perms = result.get("permissions") or {}
         return {
@@ -210,5 +210,9 @@ async def test_account(req: AccountTestRequest, username: str = Depends(require_
             "messages": list(result["errors"]) + list(result["warnings"]),
         }
     
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        await client.close()

@@ -38,20 +38,22 @@ class HousekeepingService:
                 logger.error(f"Housekeeping loop error: {e}")
     
     async def cleanup(self):
-        """Execute cleanup operations"""
+        """Execute cleanup operations via serial write queue"""
         try:
             logger.info("Running housekeeping cleanup...")
             
-            # Cleanup old data (order: oldest first)
-            FundingRepository.cleanup_old(days=7)
-            AlertsRepository.cleanup_old(days=90)
-            TradesRepository.cleanup_old(days=90)
-            AlertsRepository.cleanup_old_states(days=7)
-            
-            # WAL checkpoint to truncate WAL file
-            db_module.write_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            db_module.write_connection.commit()
-            
+            def _do_cleanup():
+                # Cleanup old data (order: oldest first)
+                FundingRepository.cleanup_old(days=7)
+                AlertsRepository.cleanup_old(days=90)
+                TradesRepository.cleanup_old(days=90)
+                AlertsRepository.cleanup_old_states(days=7)
+                
+                # WAL checkpoint to truncate WAL file
+                db_module.write_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                db_module.write_connection.commit()
+
+            await db_module.execute_write(_do_cleanup)
             logger.info("Housekeeping cleanup completed")
         
         except Exception as e:

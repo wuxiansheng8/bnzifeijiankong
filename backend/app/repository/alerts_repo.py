@@ -96,8 +96,8 @@ class AlertsRepository:
     @staticmethod
     def update_alert_state_recovered(symbol: str, kind: str, 
                                     funding_time: int, recovered_at: int,
-                                    last_rate: float):
-        """Mark alert state as recovered"""
+                                    last_rate: float, auto_commit: bool = True):
+        """Mark alert state as recovered (commit controlled by caller)"""
         now = int(time.time() * 1000)
         
         db_module.write_connection.execute("""
@@ -107,7 +107,8 @@ class AlertsRepository:
             WHERE symbol = ? AND kind = ? AND funding_time = ?
         """, (recovered_at, last_rate, now, symbol, kind, funding_time))
         
-        db_module.write_connection.commit()
+        if auto_commit:
+            db_module.write_connection.commit()
     
     @staticmethod
     def mark_ok_sent(symbol: str, kind: str, funding_time: int) -> bool:

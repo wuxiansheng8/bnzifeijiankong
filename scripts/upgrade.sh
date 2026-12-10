@@ -38,8 +38,19 @@ NEW_SHA=$(git rev-parse --short HEAD)
 awk -v sha="$NEW_SHA" 'BEGIN {done=0} /^GIT_SHA=/ {print "GIT_SHA=" sha; done=1; next} {print} END {if (!done) print "GIT_SHA=" sha}' .env > .env.tmp
 mv -- .env.tmp .env
 chmod 600 .env
-docker compose build --no-cache --build-arg "GIT_SHA=$NEW_SHA"
-docker compose up -d --force-recreate
+
+# 优先拉取 GHCR 预构建镜像（精确匹配 sha-$NEW_SHA）；拉不到则降级为本机增量构建（保留层缓存，不再 --no-cache）
+IMAGE_REPO="ghcr.io/wuxiansheng8/bnzifeijiankong"
+TARGET_IMAGE_REF=$(docker compose config --images | head -n 1)
+if docker pull "${IMAGE_REPO}:sha-${NEW_SHA}"; then
+  docker tag "${IMAGE_REPO}:sha-${NEW_SHA}" "$TARGET_IMAGE_REF"
+  echo "已拉取预构建镜像 (${IMAGE_REPO}:sha-${NEW_SHA})，跳过本机编译。"
+  docker compose up -d --force-recreate --no-build
+else
+  echo '未找到匹配的 GHCR 预构建镜像，降级为本机增量构建...'
+  docker compose build --build-arg "GIT_SHA=$NEW_SHA"
+  docker compose up -d --force-recreate
+fi
 
 verify() {
   local expected_sha="$1" port code status build

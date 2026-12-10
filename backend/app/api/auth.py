@@ -14,8 +14,9 @@ import app.db as db_module
 router = APIRouter()
 config = load_settings()
 
-# Rate limiting: 5 attempts per 15 minutes per username
-login_attempts = defaultdict(list)
+# Rate limiting: 5 attempts per 15 minutes per username (ADR-010)
+login_attempts: dict[str, list[float]] = defaultdict(list)
+MAX_RATE_LIMIT_KEYS = 10000
 
 
 class LoginRequest(BaseModel):
@@ -29,17 +30,34 @@ class PasswordChangeRequest(BaseModel):
 
 
 def check_rate_limit(username: str) -> bool:
-    """Check if login attempts exceeded (5 per 15 minutes)"""
+    """Check if login attempts exceeded (5 per 15 minutes per username)"""
     now = time()
     cutoff = now - 900  # 15 minutes
-    
-    # Clean old attempts
-    login_attempts[username] = [t for t in login_attempts[username] if t > cutoff]
-    
-    if len(login_attempts[username]) >= 5:
+
+    # 定期淘汰过期用户名 key，避免暴力枚举随机用户名导致内存无限增长
+    if len(login_attempts) >= MAX_RATE_LIMIT_KEYS:
+        expired_keys = [
+            k for k, ts_list in list(login_attempts.items())
+            if not any(t > cutoff for t in ts_list)
+        ]
+        for k in expired_keys:
+            del login_attempts[k]
+        # 若仍超上限，淘汰最久未活跃的一半条目
+        if len(login_attempts) >= MAX_RATE_LIMIT_KEYS:
+            sorted_keys = sorted(
+                login_attempts.keys(),
+                key=lambda k: login_attempts[k][-1] if login_attempts[k] else 0.0,
+            )
+            for k in sorted_keys[: len(sorted_keys) // 2]:
+                del login_attempts[k]
+
+    recent = [t for t in login_attempts.get(username, []) if t > cutoff]
+    if len(recent) >= 5:
+        login_attempts[username] = recent
         return False
-    
-    login_attempts[username].append(now)
+
+    recent.append(now)
+    login_attempts[username] = recent
     return True
 
 
@@ -133,20 +151,25 @@ async def change_password(req: PasswordChangeRequest, username: str = Depends(re
     if not verify_password(req.old_password, row[0]):
         raise HTTPException(status_code=401, detail="Invalid current password")
     
-    # Validate new password (8-72 bytes for bcrypt)
-    if len(req.new_password) < 8 or len(req.new_password) > 72:
-        raise HTTPException(status_code=400, detail="Password must be 8-72 characters")
+    # Validate new password (8-72 UTF-8 bytes for bcrypt, per ADR-010)
+    pass_bytes = len(req.new_password.encode("utf-8"))
+    if pass_bytes < 8 or pass_bytes > 72:
+        raise HTTPException(status_code=400, detail="Password must be 8-72 bytes")
     
     # Hash new password
     new_hash = hash_password(req.new_password)
     
-    # Update in database
-    import time
-    db_module.write_connection.execute(
-        "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = 1",
-        (new_hash, int(time.time() * 1000))
-    )
-    db_module.write_connection.commit()
+    # Update in database via serial write queue
+    now_ms = int(time() * 1000)
+
+    def _update_password():
+        db_module.write_connection.execute(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = 1",
+            (new_hash, now_ms)
+        )
+        db_module.write_connection.commit()
+
+    await db_module.execute_write(_update_password)
     
     logger.info(f"Password changed for user: {username}")
     

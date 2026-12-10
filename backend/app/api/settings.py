@@ -2,9 +2,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 import json
+from loguru import logger
 
 from app.config import load_settings
-from app.db import get_read_conn
+from app.db import get_read_conn, execute_write
 from app.api.auth import require_auth
 from app.repository.settings_repo import SettingsRepository
 from app.security import AESCipher
@@ -144,7 +145,7 @@ async def update_settings(req: SettingsUpdate, username: str = Depends(require_a
         updates["flashduty_key_nonce"] = nonce
     
     if updates:
-        SettingsRepository.update(updates)
+        await execute_write(SettingsRepository.update, updates)
     
     return {"success": True}
 
@@ -164,6 +165,7 @@ async def test_telegram(username: str = Depends(require_auth)):
     if not settings or not settings.get("tg_bot_token_enc"):
         raise HTTPException(status_code=400, detail="Telegram not configured")
     
+    notifier = None
     try:
         token = cipher.decrypt(settings["tg_bot_token_enc"], settings["tg_bot_token_nonce"])
         chat_id = settings.get("tg_chat_id")
@@ -173,15 +175,19 @@ async def test_telegram(username: str = Depends(require_auth)):
         
         notifier = TelegramNotifier(token, chat_id)
         result = await notifier.test()
-        await notifier.close()
         
         if result.success:
             return {"success": True, "message": "Test message sent"}
         else:
             return {"success": False, "error": result.error}
     
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if notifier is not None:
+            await notifier.close()
 
 
 @router.post("/settings/test-flashduty")
@@ -199,17 +205,22 @@ async def test_flashduty(username: str = Depends(require_auth)):
     if not settings or not settings.get("flashduty_key_enc"):
         raise HTTPException(status_code=400, detail="FlashDuty not configured")
     
+    notifier = None
     try:
         key = cipher.decrypt(settings["flashduty_key_enc"], settings["flashduty_key_nonce"])
         
         notifier = FlashDutyNotifier(key)
         result = await notifier.test()
-        await notifier.close()
         
         if result.success:
             return {"success": True, "message": "Test alert sent"}
         else:
             return {"success": False, "error": result.error}
     
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if notifier is not None:
+            await notifier.close()

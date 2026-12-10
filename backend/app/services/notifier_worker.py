@@ -4,7 +4,7 @@ import json
 from typing import Dict
 from loguru import logger
 
-from app.db import get_read_conn
+from app.db import get_read_conn, execute_write
 from app.config import load_settings
 from app.security import AESCipher
 from app.services.notifier.telegram import TelegramNotifier
@@ -160,8 +160,10 @@ class NotifierWorkerService:
                 return False
             
             notifier = TelegramNotifier(token, chat_id)
-            result = await notifier.send(alert_msg)
-            await notifier.close()
+            try:
+                result = await notifier.send(alert_msg)
+            finally:
+                await notifier.close()
             
             if result.success:
                 logger.info(f"Telegram sent: {alert_msg.symbol} {alert_msg.alert_type}")
@@ -187,8 +189,10 @@ class NotifierWorkerService:
             key = self.cipher.decrypt(settings["flashduty_key_enc"], settings["flashduty_key_nonce"])
             
             notifier = FlashDutyNotifier(key)
-            result = await notifier.send(alert_msg)
-            await notifier.close()
+            try:
+                result = await notifier.send(alert_msg)
+            finally:
+                await notifier.close()
             
             if result.success:
                 logger.info(f"FlashDuty sent: {alert_msg.symbol} {alert_msg.alert_type}")
@@ -263,12 +267,14 @@ class NotifierWorkerService:
             key = self.cipher.decrypt(settings["flashduty_key_enc"], settings["flashduty_key_nonce"])
             
             notifier = FlashDutyNotifier(key)
-            result = await notifier.send_ok(symbol, kind, funding_time)
-            await notifier.close()
+            try:
+                result = await notifier.send_ok(symbol, kind, funding_time)
+            finally:
+                await notifier.close()
             
             if result.success:
-                # Only mark ok_sent after successful send
-                updated = AlertsRepository.mark_ok_sent(symbol, kind, funding_time)
+                # Only mark ok_sent after successful send (via serial write queue)
+                updated = await execute_write(AlertsRepository.mark_ok_sent, symbol, kind, funding_time)
                 if updated:
                     logger.info(f"FlashDuty Ok sent and marked: {symbol} {kind}")
                 else:

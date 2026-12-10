@@ -3,11 +3,12 @@ import time
 from typing import Dict, Set
 from loguru import logger
 
-from app.db import get_read_conn
+from app.db import get_read_conn, execute_write
 from app.config import load_settings
 from app.repository.accounts_repo import AccountsRepository
 from app.repository.positions_repo import PositionsRepository
 from app.repository.account_balance_repo import AccountBalanceRepository
+from app.repository.settings_repo import SettingsRepository
 from app.repository.trades_repo import TradesRepository
 from app.services.binance.rest import BinanceRESTClient
 from app.services.binance.parser import parse_position_risk, parse_account, parse_user_trades
@@ -39,6 +40,7 @@ class AccountsSyncService:
         """Sync single account positions and balance"""
         account_id = account["id"]
         
+        client = None
         try:
             # Decrypt credentials
             api_key = self.cipher.decrypt(account["api_key_enc"], account["api_key_nonce"])
@@ -54,13 +56,11 @@ class AccountsSyncService:
             positions = parse_position_risk(position_data)
             balance = parse_account(account_data)
             
-            # Update database
-            PositionsRepository.upsert_positions(account_id, positions)
-            AccountBalanceRepository.upsert_balance(account_id, balance)
-            
-            # Update sync status
+            # Update database via serial write queue
             now = int(time.time() * 1000)
-            AccountsRepository.update_sync_status(account_id, now, None)
+            await execute_write(PositionsRepository.upsert_positions, account_id, positions)
+            await execute_write(AccountBalanceRepository.upsert_balance, account_id, balance)
+            await execute_write(AccountsRepository.update_sync_status, account_id, now, None)
             
             # Check if positions changed (detect per-symbol changes)
             current_positions = {
@@ -93,16 +93,17 @@ class AccountsSyncService:
                     await self.sync_trades(client, account_id, recent_symbols)
                     self.last_trade_sync[account_id] = now
             
-            await client.close()
-            
             logger.debug(f"Account synced: {account['label']} ({len(positions)} positions)")
             
             return True
         
         except Exception as e:
             logger.error(f"Account sync failed: {account['label']} - {e}")
-            AccountsRepository.update_sync_status(account_id, int(time.time() * 1000), str(e))
+            await execute_write(AccountsRepository.update_sync_status, account_id, int(time.time() * 1000), str(e))
             return False
+        finally:
+            if client is not None:
+                await client.close()
     
     async def sync_trades(self, client: BinanceRESTClient, account_id: str, symbols: list):
         """
@@ -131,25 +132,30 @@ class AccountsSyncService:
                     logger.warning(f"Failed to fetch trades for {symbol}: {e}")
             
             if all_trades:
-                TradesRepository.bulk_upsert_trades(account_id, all_trades)
+                await execute_write(TradesRepository.bulk_upsert_trades, account_id, all_trades)
                 logger.debug(f"Synced {len(all_trades)} trades for {len(symbols)} symbols")
         
         except Exception as e:
             logger.error(f"Trade sync error: {e}")
     
+    def _get_sync_interval(self) -> int:
+        """Read latest sync_interval_sec from settings (hot-reloadable)"""
+        try:
+            with get_read_conn(config.DB_PATH) as conn:
+                settings = SettingsRepository.get(conn)
+                val = int(settings.get("sync_interval_sec", 3)) if settings else 3
+                return max(1, val)
+        except Exception:
+            return 3
+
     async def run(self):
-        """Main sync loop: every 3 seconds"""
+        """Main sync loop: interval hot-reloaded from settings"""
         self.running = True
-        
-        # Get sync interval from settings (default 3s)
-        with get_read_conn(config.DB_PATH) as conn:
-            from app.repository.settings_repo import SettingsRepository
-            settings = SettingsRepository.get(conn)
-            sync_interval = settings.get("sync_interval_sec", 3) if settings else 3
-        
+        sync_interval = self._get_sync_interval()
         logger.info(f"Account sync service started (interval: {sync_interval}s)")
         
         while self.running:
+            sync_interval = self._get_sync_interval()
             try:
                 # Get enabled accounts
                 with get_read_conn(config.DB_PATH) as conn:

@@ -148,18 +148,19 @@ app.include_router(ws.router, tags=["websocket"])
 # Serve frontend static files (after API routes)
 frontend_dist = Path("frontend/dist")
 if frontend_dist.exists():
-    app.mount("/assets", StaticFiles(directory=frontend_dist / "assets"), name="assets")
+    frontend_dist_resolved = frontend_dist.resolve()
+    app.mount("/assets", StaticFiles(directory=frontend_dist_resolved / "assets"), name="assets")
     
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
         """Serve SPA, fallback to index.html for client-side routing"""
-        file_path = frontend_dist / full_path
-        
-        if file_path.is_file():
-            return FileResponse(file_path)
+        # 严格校验解析后的路径仍在 frontend/dist 内，防止路径遍历读取容器内敏感文件
+        candidate = (frontend_dist_resolved / full_path).resolve()
+        if candidate.is_relative_to(frontend_dist_resolved) and candidate.is_file():
+            return FileResponse(candidate)
         
         # Fallback to index.html for SPA routing
-        return FileResponse(frontend_dist / "index.html")
+        return FileResponse(frontend_dist_resolved / "index.html")
 else:
     logger.warning("Frontend dist not found, serving API only")
 

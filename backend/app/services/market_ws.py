@@ -8,6 +8,7 @@ from app.services.binance.rest import BinanceRESTClient
 from app.services.binance.parser import parse_mark_price_stream, parse_premium_index
 from app.services.registry import registry
 from app.services.broadcaster import broadcaster
+from app.db import execute_write
 from app.repository.funding_repo import FundingRepository
 
 # Rate snapshot interval: 120 seconds (fixed, per lead directive)
@@ -115,9 +116,9 @@ class MarketWebSocketService:
                         "ts": now
                     })
                 
-                # Bulk insert
+                # Bulk insert via serial write queue
                 if snapshots:
-                    FundingRepository.bulk_insert_snapshots(snapshots)
+                    await execute_write(FundingRepository.bulk_insert_snapshots, snapshots)
                     logger.debug(f"Rate snapshot saved: {len(snapshots)} symbols")
             
             except Exception as e:

@@ -1,6 +1,8 @@
 # 币安合约资金费率监控
 
-Debian 13 / Ubuntu 系统的 Docker 单容器部署。有 `package-lock.json` 时前端构建优先使用 `npm ci` 以保证依赖可复现；没有 lockfile 时使用 `npm install`。安装脚本支持在项目目录运行 `bash scripts/install.sh`，也支持仓库提供的远程 `curl ... | sudo bash` 方式；首次安装只询问端口、网页账号和网页密码。
+Debian 13 / Ubuntu 系统的 Docker 单容器部署。默认优先拉取 GitHub Container Registry（GHCR）多架构预构建镜像（秒级启动）；若对应版本预构建镜像尚未就绪或无法访问，自动降级为本机增量构建（有 `package-lock.json` 时前端构建优先使用 `npm ci`）。安装脚本支持在项目目录运行 `bash scripts/install.sh`，也支持仓库提供的远程 `curl ... | sudo bash` 方式；首次安装只询问端口、网页账号和网页密码。
+
+> 如使用自己 Fork 的仓库并启用 GHCR 预构建，首次推送后请在 GitHub 的 **Packages → Package settings** 中将镜像包设为 **Public**，服务器即可免登录直接拉取。
 
 ## 安装
 
