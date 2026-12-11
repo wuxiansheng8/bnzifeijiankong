@@ -137,6 +137,21 @@ class AlertsRepository:
         """)
         
         return [dict(row) for row in cursor.fetchall()]
+
+    @staticmethod
+    def get_all_states(conn: sqlite3.Connection, recovered_days: int = 7) -> List[dict]:
+        """
+        Get all active breached alerts plus recent recovered states (within N days)
+        for in-memory deduplication in evaluator loop.
+        """
+        cutoff_ts = int(time.time() * 1000) - (recovered_days * 86400 * 1000)
+        cursor = conn.execute("""
+            SELECT * FROM alert_state
+            WHERE status = 'breached'
+               OR (status = 'recovered' AND updated_at >= ?)
+        """, (cutoff_ts,))
+        
+        return [dict(row) for row in cursor.fetchall()]
     
     @staticmethod
     def get_pending_ok(conn: sqlite3.Connection, 

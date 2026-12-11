@@ -301,6 +301,29 @@ def init_schema(conn: sqlite3.Connection, web_user: str, web_pass_hash: str):
         
         logger.info("Seed integrity verified: users table has 1 row")
 
+    # Schema version 2: 幂等补齐老库 alert_state.updated_at 列并回填历史行
+    if current_version < 2:
+        logger.info("Applying schema version 2 (alert_state.updated_at)...")
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(alert_state)")}
+        if "updated_at" in cols:
+            logger.info("alert_state.updated_at already exists, skipping ALTER")
+        else:
+            conn.execute(
+                "ALTER TABLE alert_state ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"
+            )
+            conn.execute(
+                "UPDATE alert_state SET updated_at = COALESCE(recovered_at, fired_at) WHERE updated_at = 0"
+            )
+            logger.info("Added alert_state.updated_at and backfilled from recovered_at/fired_at")
+
+        import time
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+            (2, int(time.time() * 1000), "Ensure alert_state.updated_at exists"),
+        )
+        conn.commit()
+        logger.info("Schema version 2 applied successfully")
+
 
 async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
     """

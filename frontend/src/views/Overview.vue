@@ -21,9 +21,16 @@ const marketStore = useMarketStore()
 const themeStore = useThemeStore()
 
 type TabKey = 'all' | '1' | '4' | '8'
+type RateSortOrder = 'asc' | 'desc'
 const activeTab = ref<TabKey>('all')
+const searchQuery = ref<string>('')
+const rateSortOrder = ref<RateSortOrder>('asc')
 const DEFAULT_VISIBLE_ROWS = 50
 const showAll = reactive<Record<TabKey, boolean>>({ all: false, '1': false, '4': false, '8': false })
+
+function toggleRateSort(): void {
+  rateSortOrder.value = rateSortOrder.value === 'asc' ? 'desc' : 'asc'
+}
 
 const tabs = computed<{ key: TabKey; label: string; count: number }[]>(() => [
   { key: 'all', label: '全部', count: marketStore.totalCount },
@@ -33,8 +40,17 @@ const tabs = computed<{ key: TabKey; label: string; count: number }[]>(() => [
 ])
 
 const activeFullRows = computed<RateItem[]>(() => {
-  if (activeTab.value === 'all') return marketStore.allRates
-  return marketStore.byInterval(Number(activeTab.value) as 1 | 4 | 8)
+  const base =
+    activeTab.value === 'all'
+      ? marketStore.allRates
+      : marketStore.byInterval(Number(activeTab.value) as 1 | 4 | 8)
+
+  const q = searchQuery.value.trim().toUpperCase()
+  const filtered = q ? base.filter((item) => item.symbol.toUpperCase().includes(q)) : base
+
+  return [...filtered].sort((a, b) =>
+    rateSortOrder.value === 'asc' ? a.rate - b.rate : b.rate - a.rate,
+  )
 })
 
 const visibleRows = computed<RateItem[]>(() => {
@@ -50,17 +66,20 @@ const chartEl = ref<HTMLDivElement | null>(null)
 let chart: EChartsType | null = null
 let refreshTimer: number | null = null
 
-function rateClass(rate: number): string {
+function rateClass(rate: number | undefined | null): string {
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) return ''
   if (rate < 0) return 'rate-neg'
   if (rate > 0) return 'rate-pos'
   return ''
 }
 
-function formatRate(rate: number): string {
+function formatRate(rate: number | undefined | null): string {
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) return '-'
   return `${rate.toFixed(4)}%`
 }
 
-function formatMark(mark: number): string {
+function formatMark(mark: number | undefined | null): string {
+  if (typeof mark !== 'number' || !Number.isFinite(mark)) return '-'
   return mark.toLocaleString('en-US', { maximumFractionDigits: 4 })
 }
 
@@ -233,8 +252,8 @@ onUnmounted(() => {
 
       <div v-else class="triggered-list">
         <div
-          v-for="item in marketStore.triggered"
-          :key="item.symbol"
+          v-for="(item, idx) in marketStore.triggered"
+          :key="`${item.symbol}-${item.next_funding_time ?? idx}`"
           class="triggered-row"
           @click="openDrawer(item.symbol)"
         >
@@ -258,34 +277,64 @@ onUnmounted(() => {
 
     <GlassCard title="全市场资金费率" class="rates-card">
       <template #extra>
-        <div class="interval-tabs" role="tablist" aria-label="按结算周期筛选">
-          <button
-            v-for="tab in tabs"
-            :key="tab.key"
-            type="button"
-            role="tab"
-            :aria-selected="activeTab === tab.key"
-            class="interval-tab"
-            :class="{ active: activeTab === tab.key }"
-            @click="activeTab = tab.key"
-          >
-            <span>{{ tab.label }}</span>
-            <span class="tab-count">{{ tab.count }}</span>
-          </button>
+        <div class="rates-toolbar">
+          <div class="symbol-search-wrap">
+            <input
+              v-model="searchQuery"
+              type="text"
+              class="symbol-search-input"
+              placeholder="搜索交易对 (如 BTC)"
+              aria-label="搜索交易对"
+            />
+            <button
+              v-if="searchQuery"
+              type="button"
+              class="symbol-search-clear"
+              aria-label="清空搜索"
+              @click="searchQuery = ''"
+            >
+              ×
+            </button>
+          </div>
+          <div class="interval-tabs" role="tablist" aria-label="按结算周期筛选">
+            <button
+              v-for="tab in tabs"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              :aria-selected="activeTab === tab.key"
+              class="interval-tab"
+              :class="{ active: activeTab === tab.key }"
+              @click="activeTab = tab.key"
+            >
+              <span>{{ tab.label }}</span>
+              <span class="tab-count">{{ tab.count }}</span>
+            </button>
+          </div>
         </div>
       </template>
 
       <div class="rate-table">
         <div class="rate-head">
           <span>交易对</span>
-          <span class="align-right">当前费率</span>
+          <button
+            type="button"
+            class="sort-head-btn align-right"
+            :title="rateSortOrder === 'asc' ? '当前升序（负费率优先），点击切换降序' : '当前降序（正费率优先），点击切换升序'"
+            @click="toggleRateSort"
+          >
+            <span>当前费率</span>
+            <span class="sort-indicator" aria-hidden="true">{{ rateSortOrder === 'asc' ? '↑' : '↓' }}</span>
+          </button>
           <span class="align-right col-interval">周期</span>
           <span class="align-right">标记价</span>
           <span class="align-right">下次结算</span>
           <span class="align-right col-dir">方向</span>
         </div>
 
-        <div v-if="visibleRows.length === 0" class="table-empty">暂无数据</div>
+        <div v-if="visibleRows.length === 0" class="table-empty">
+          {{ searchQuery.trim() ? `未找到匹配 "${searchQuery.trim()}" 的交易对` : '暂无数据' }}
+        </div>
 
         <div
           v-for="item in visibleRows"
@@ -442,6 +491,85 @@ onUnmounted(() => {
   border-radius: 50%;
   background: #16a34a;
   display: inline-block;
+}
+
+.rates-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.symbol-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.symbol-search-input {
+  width: 170px;
+  height: 32px;
+  padding: 0 26px 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
+  color: var(--text-1);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.symbol-search-input::placeholder {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.symbol-search-input:focus {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+}
+
+.symbol-search-clear {
+  position: absolute;
+  right: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+
+.symbol-search-clear:hover {
+  color: var(--text-1);
+}
+
+.sort-head-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.15s ease;
+}
+
+.sort-head-btn:hover {
+  color: var(--text-1);
+}
+
+.sort-indicator {
+  font-size: 12px;
+  font-weight: 700;
+  color: #2563eb;
 }
 
 .interval-tabs {

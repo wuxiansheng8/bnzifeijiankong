@@ -41,17 +41,17 @@ class AlertEvaluatorService:
             try:
                 await asyncio.sleep(1)  # Check every second
                 
-                # 每轮单次读连接：批量加载配置与当前所有 breached 状态，避免每秒开 500+ 次连接
+                # 每轮单次读连接：批量加载配置与所有活跃告警状态（breached + 近7天 recovered），避免每秒开 500+ 次连接
                 with get_read_conn(config.DB_PATH) as conn:
                     settings = SettingsRepository.get(conn)
-                    breached_rows = AlertsRepository.get_breached_alerts(conn)
+                    state_rows = AlertsRepository.get_all_states(conn)
                 
                 if not settings:
                     continue
                 
-                breached_map = {
+                state_map = {
                     (row["symbol"], row["kind"], row["funding_time"]): row
-                    for row in breached_rows
+                    for row in state_rows
                 }
                 
                 # Initialize evaluator with current settings
@@ -61,13 +61,13 @@ class AlertEvaluatorService:
                 all_rates = registry.get_all()
                 
                 for symbol, rate_data in all_rates.items():
-                    await self.evaluate_symbol(symbol, rate_data, settings, breached_map)
+                    await self.evaluate_symbol(symbol, rate_data, settings, state_map)
             
             except Exception as e:
                 logger.error(f"Evaluator loop error: {e}")
     
     async def evaluate_symbol(self, symbol: str, rate_data: dict, settings: dict,
-                              breached_map: dict | None = None):
+                              state_map: dict | None = None):
         """Evaluate single symbol for breach and recovery"""
         try:
             rate = rate_data["rate"]
@@ -78,12 +78,15 @@ class AlertEvaluatorService:
             is_breach, kind, is_dnd = self.evaluator.evaluate_breach(rate)
             
             if is_breach and kind:
-                await self.handle_breach(symbol, rate, kind, funding_time, interval_hours, is_dnd, settings)
+                await self.handle_breach(
+                    symbol, rate, kind, funding_time, interval_hours,
+                    is_dnd, settings, state_map
+                )
             
             # Check recovery for existing breached states
             for check_kind in ("neg", "pos"):
-                if breached_map is not None:
-                    state = breached_map.get((symbol, check_kind, funding_time))
+                if state_map is not None:
+                    state = state_map.get((symbol, check_kind, funding_time))
                 else:
                     with get_read_conn(config.DB_PATH) as conn:
                         state = AlertsRepository.get_alert_state(conn, symbol, check_kind, funding_time)
@@ -92,7 +95,10 @@ class AlertEvaluatorService:
                     is_recovered = self.evaluator.evaluate_recovery(rate, check_kind)
                     
                     if is_recovered:
-                        await self.handle_recovery(symbol, rate, check_kind, funding_time, interval_hours, state)
+                        await self.handle_recovery(
+                            symbol, rate, check_kind, funding_time,
+                            interval_hours, state, settings
+                        )
                     else:
                         # Reset recovery counter if not recovered
                         counter_key = f"{symbol}:{check_kind}:{funding_time}"
@@ -103,12 +109,16 @@ class AlertEvaluatorService:
     
     async def handle_breach(self, symbol: str, rate: float, kind: str, 
                            funding_time: int, interval_hours: int, 
-                           is_dnd: bool, settings: dict):
+                           is_dnd: bool, settings: dict,
+                           state_map: dict | None = None):
         """Handle breach detection"""
         try:
-            # Check if already breached in this cycle (deduplication)
-            with get_read_conn(config.DB_PATH) as conn:
-                existing = AlertsRepository.get_alert_state(conn, symbol, kind, funding_time)
+            # 优先使用主循环加载的内存状态快照，避免每次越线新开 DB 读连接
+            if state_map is not None:
+                existing = state_map.get((symbol, kind, funding_time))
+            else:
+                with get_read_conn(config.DB_PATH) as conn:
+                    existing = AlertsRepository.get_alert_state(conn, symbol, kind, funding_time)
             
             if existing and existing["status"] == "breached":
                 # Already breached and not recovered, skip
@@ -202,7 +212,8 @@ class AlertEvaluatorService:
             logger.error(f"Breach handling error: {e}")
     
     async def handle_recovery(self, symbol: str, rate: float, kind: str,
-                             funding_time: int, interval_hours: int, state: dict):
+                             funding_time: int, interval_hours: int, state: dict,
+                             settings: dict):
         """Handle recovery detection (requires 2 consecutive frames)"""
         try:
             counter_key = f"{symbol}:{kind}:{funding_time}"
@@ -218,7 +229,11 @@ class AlertEvaluatorService:
             
             # Confirmed recovery after 2 frames
             now = int(time.time() * 1000)
-            threshold = state["last_rate"]  # Use original threshold
+            # 阈值来自当前设置（与 breach 一致）；state["last_rate"] 是触发时的费率，不是阈值
+            threshold = settings["neg_threshold"] if kind == "neg" else settings.get("pos_threshold")
+            if threshold is None:
+                # 正费率阈值被关闭清空时，用 0.0 兜底避免写入 REAL NOT NULL 列失败
+                threshold = 0.0
             channels = {"telegram": "queued"}  # TG only, not FD
             channels_json = json.dumps(channels)
 
