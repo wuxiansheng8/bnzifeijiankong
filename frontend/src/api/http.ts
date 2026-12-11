@@ -96,8 +96,10 @@ export interface AccountUpdatePayload {
 }
 
 export interface OkResponse {
-  ok: boolean;
+  ok?: boolean;
+  success?: boolean;
   message?: string;
+  error?: string;
 }
 
 export interface MarketStatusPayload {

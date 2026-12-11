@@ -847,10 +847,10 @@ async function handleTestTelegram(): Promise<void> {
   testingTelegram.value = true;
   try {
     const res = await api.testTelegram();
-    if (res.ok) {
+    if (res.success ?? res.ok) {
       message.success(res.message || 'Telegram 测试消息发送成功');
     } else {
-      message.error(res.message || 'Telegram 测试失败');
+      message.error(res.error || res.message || 'Telegram 测试失败');
     }
   } catch (err: unknown) {
     message.error(getErrorMessage(err, 'Telegram 测试失败'));
@@ -863,10 +863,10 @@ async function handleTestFlashduty(): Promise<void> {
   testingFlashduty.value = true;
   try {
     const res = await api.testFlashduty();
-    if (res.ok) {
+    if (res.success ?? res.ok) {
       message.success(res.message || 'FlashDuty 测试告警推送成功');
     } else {
-      message.error(res.message || 'FlashDuty 测试失败');
+      message.error(res.error || res.message || 'FlashDuty 测试失败');
     }
   } catch (err: unknown) {
     message.error(getErrorMessage(err, 'FlashDuty 测试失败'));
@@ -899,7 +899,7 @@ async function handleSaveSettings(): Promise<void> {
 
     const flashdutyKey = settingsForm.flashduty_integration_key.trim();
     if (flashdutyKey !== '') {
-      payload.flashduty_integration_key = flashdutyKey;
+      payload.flashduty_key = flashdutyKey;
     }
 
     await api.updateSettings(payload);

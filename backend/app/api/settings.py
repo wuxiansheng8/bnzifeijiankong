@@ -49,6 +49,7 @@ class SettingsUpdate(BaseModel):
     tg_chat_id: Optional[str] = None
     flashduty_enabled: Optional[bool] = None
     flashduty_key: Optional[str] = None
+    flashduty_integration_key: Optional[str] = None
     fd_ok_delay_sec: Optional[int] = None
     dnd_enabled: Optional[bool] = None
     dnd_start: Optional[str] = None
@@ -161,9 +162,10 @@ async def update_settings(req: SettingsUpdate, username: str = Depends(require_a
         updates["tg_bot_token_enc"] = enc
         updates["tg_bot_token_nonce"] = nonce
     
-    if req.flashduty_key is not None:
+    raw_fd_key = req.flashduty_key if req.flashduty_key is not None else req.flashduty_integration_key
+    if raw_fd_key is not None:
         # Support pasting full webhook URL, extract key
-        key = req.flashduty_key
+        key = raw_fd_key
         if "integration_key=" in key:
             key = key.split("integration_key=")[1].split("&")[0]
         
@@ -204,9 +206,9 @@ async def test_telegram(username: str = Depends(require_auth)):
         result = await notifier.test()
         
         if result.success:
-            return {"success": True, "message": "Test message sent"}
+            return {"success": True, "ok": True, "message": "Telegram 测试消息已发送"}
         else:
-            return {"success": False, "error": result.error}
+            return {"success": False, "ok": False, "error": result.error}
     
     except HTTPException:
         raise
@@ -240,9 +242,9 @@ async def test_flashduty(username: str = Depends(require_auth)):
         result = await notifier.test()
         
         if result.success:
-            return {"success": True, "message": "Test alert sent"}
+            return {"success": True, "ok": True, "message": "FlashDuty 测试告警已发送"}
         else:
-            return {"success": False, "error": result.error}
+            return {"success": False, "ok": False, "error": result.error}
     
     except HTTPException:
         raise
