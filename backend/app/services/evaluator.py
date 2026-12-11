@@ -36,6 +36,10 @@ class AlertEvaluatorService:
         """Main evaluator loop: triggered by market data updates"""
         self.running = True
         logger.info("Alert evaluator service started")
+        try:
+            await db_module.execute_write(AlertsRepository.expire_stale_breached)
+        except Exception as e:
+            logger.warning(f"Startup expire_stale_breached failed: {e}")
         
         while self.running:
             try:
@@ -74,8 +78,8 @@ class AlertEvaluatorService:
             funding_time = rate_data["funding_time"]
             interval_hours = rate_data.get("interval_hours", 8)
             
-            # Check breach
-            is_breach, kind, is_dnd = self.evaluator.evaluate_breach(rate)
+            # Check breach (per-interval switch & thresholds)
+            is_breach, kind, is_dnd = self.evaluator.evaluate_breach(rate, interval_hours)
             
             if is_breach and kind:
                 await self.handle_breach(
@@ -92,7 +96,7 @@ class AlertEvaluatorService:
                         state = AlertsRepository.get_alert_state(conn, symbol, check_kind, funding_time)
                 
                 if state and state["status"] == "breached":
-                    is_recovered = self.evaluator.evaluate_recovery(rate, check_kind)
+                    is_recovered = self.evaluator.evaluate_recovery(rate, check_kind, interval_hours)
                     
                     if is_recovered:
                         await self.handle_recovery(
@@ -120,8 +124,8 @@ class AlertEvaluatorService:
                 with get_read_conn(config.DB_PATH) as conn:
                     existing = AlertsRepository.get_alert_state(conn, symbol, kind, funding_time)
             
-            if existing and existing["status"] == "breached":
-                # Already breached and not recovered, skip
+            if existing and existing["status"] in ("breached", "dismissed", "expired"):
+                # Already breached (or dismissed/expired in this cycle), skip to avoid duplicate/UNIQUE errors
                 return
             
             # If status='recovered', allow re-breach: update back to breached in same transaction
@@ -131,7 +135,8 @@ class AlertEvaluatorService:
             
             # Write breach state + alert record in same transaction via serial write queue
             now = int(time.time() * 1000)
-            threshold = settings["neg_threshold"] if kind == "neg" else settings.get("pos_threshold")
+            ev = self.evaluator or AlertEvaluator(settings)
+            threshold = ev.get_threshold(kind, interval_hours)
             
             if threshold is None:
                 return
@@ -229,10 +234,11 @@ class AlertEvaluatorService:
             
             # Confirmed recovery after 2 frames
             now = int(time.time() * 1000)
-            # 阈值来自当前设置（与 breach 一致）；state["last_rate"] 是触发时的费率，不是阈值
-            threshold = settings["neg_threshold"] if kind == "neg" else settings.get("pos_threshold")
+            # 阈值来自当前周期配置（与 breach 一致）；state["last_rate"] 是触发时的费率，不是阈值
+            ev = self.evaluator or AlertEvaluator(settings)
+            threshold = ev.get_threshold(kind, interval_hours)
             if threshold is None:
-                # 正费率阈值被关闭清空时，用 0.0 兜底避免写入 REAL NOT NULL 列失败
+                # 对应阈值被清空关闭时，用 0.0 兜底避免写入 REAL NOT NULL 列失败
                 threshold = 0.0
             channels = {"telegram": "queued"}  # TG only, not FD
             channels_json = json.dumps(channels)

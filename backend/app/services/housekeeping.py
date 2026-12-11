@@ -43,6 +43,8 @@ class HousekeepingService:
             logger.info("Running housekeeping cleanup...")
             
             def _do_cleanup():
+                # Expire orphaned breached rows from ended funding cycles
+                AlertsRepository.expire_stale_breached()
                 # Cleanup old data (order: oldest first)
                 FundingRepository.cleanup_old(days=7)
                 AlertsRepository.cleanup_old(days=90)

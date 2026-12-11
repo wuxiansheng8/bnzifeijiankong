@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from typing import Optional
+from typing import Dict, Optional
 import json
 from loguru import logger
 
@@ -9,15 +9,23 @@ from app.db import get_read_conn, execute_write
 from app.api.auth import require_auth
 from app.repository.settings_repo import SettingsRepository
 from app.security import AESCipher
+from app.services.rules import normalize_interval_thresholds
 
 
 router = APIRouter()
 config = load_settings()
 
 
+class IntervalThresholdItem(BaseModel):
+    enabled: bool = True
+    neg: Optional[float] = None
+    pos: Optional[float] = None
+
+
 class SettingsResponse(BaseModel):
     neg_threshold: float
     pos_threshold: Optional[float]
+    interval_thresholds: Dict[str, IntervalThresholdItem]
     recovery_ratio: float
     tg_enabled: bool
     tg_chat_id: Optional[str]
@@ -34,6 +42,7 @@ class SettingsResponse(BaseModel):
 class SettingsUpdate(BaseModel):
     neg_threshold: Optional[float] = None
     pos_threshold: Optional[float] = None
+    interval_thresholds: Optional[Dict[str, IntervalThresholdItem]] = None
     recovery_ratio: Optional[float] = None
     tg_enabled: Optional[bool] = None
     tg_bot_token: Optional[str] = None
@@ -77,9 +86,16 @@ async def get_settings(username: str = Depends(require_auth)):
         except Exception as e:
             logger.warning(f"Failed to decrypt FD key: {e}")
     
+    interval_thresholds = normalize_interval_thresholds(
+        settings.get("interval_thresholds"),
+        fallback_neg=settings["neg_threshold"],
+        fallback_pos=settings.get("pos_threshold"),
+    )
+
     return {
         "neg_threshold": settings["neg_threshold"],
         "pos_threshold": settings.get("pos_threshold"),
+        "interval_thresholds": interval_thresholds,
         "recovery_ratio": settings["recovery_ratio"],
         "tg_enabled": bool(settings["tg_enabled"]),
         "tg_chat_id": settings.get("tg_chat_id"),
@@ -105,10 +121,21 @@ async def update_settings(req: SettingsUpdate, username: str = Depends(require_a
     updates = {}
     
     # Simple fields - use model_fields_set to detect explicit submission
-    if "neg_threshold" in req.model_fields_set:
+    if "neg_threshold" in req.model_fields_set and req.neg_threshold is not None:
         updates["neg_threshold"] = req.neg_threshold
     if "pos_threshold" in req.model_fields_set:
         updates["pos_threshold"] = req.pos_threshold  # Allow None to disable
+    if "interval_thresholds" in req.model_fields_set and req.interval_thresholds is not None:
+        normalized = normalize_interval_thresholds(
+            {k: v.model_dump() for k, v in req.interval_thresholds.items()}
+        )
+        updates["interval_thresholds"] = json.dumps(normalized)
+        # interval_thresholds 为唯一权威配置源；此处同步 8h 到旧列仅用于兼容历史 schema（neg_threshold 为 NOT NULL，留空时保留旧值）
+        cfg_8h = normalized.get("8")
+        if cfg_8h:
+            if cfg_8h.get("neg") is not None:
+                updates["neg_threshold"] = cfg_8h["neg"]
+            updates["pos_threshold"] = cfg_8h.get("pos")
     if "recovery_ratio" in req.model_fields_set:
         updates["recovery_ratio"] = req.recovery_ratio
     if "tg_enabled" in req.model_fields_set:

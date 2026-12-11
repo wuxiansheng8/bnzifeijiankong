@@ -64,7 +64,7 @@ export interface AccountItem {
   id: string;
   label: string;
   api_key_mask: string;
-  permissions: string | null;
+  permissions: PermissionsResult | string | null;
   enabled: boolean;
   last_sync_at: number | null;
   last_error: string | null;
@@ -84,6 +84,7 @@ export interface AccountCreatePayload {
   api_key: string;
   api_secret: string;
   enabled?: boolean;
+  permissions?: PermissionsResult | null;
 }
 
 export interface AccountUpdatePayload {
@@ -91,6 +92,7 @@ export interface AccountUpdatePayload {
   api_key?: string;
   api_secret?: string;
   enabled?: boolean;
+  permissions?: PermissionsResult | null;
 }
 
 export interface OkResponse {
@@ -103,8 +105,16 @@ export interface MarketStatusPayload {
   stale: boolean;
 }
 
+export interface TriggeredItem extends RateItem {
+  kind?: string;
+  funding_time?: number;
+  status?: string;
+  fired_at?: number;
+  ok_sent?: number;
+}
+
 export interface OverviewResponse {
-  triggered: RateItem[];
+  triggered: TriggeredItem[];
   byInterval: Record<string, RateItem[]>;
   status: MarketStatusPayload;
 }
@@ -238,12 +248,31 @@ export const api = {
     return http.post<PermissionsResult>('/accounts/test', { api_key, api_secret }).then((r) => r.data);
   },
 
+  async testSavedAccount(id: string): Promise<PermissionsResult> {
+    return http.post<PermissionsResult>(`/accounts/${encodeURIComponent(id)}/test`).then((r) => r.data);
+  },
+
   async alerts(limit?: number, offset?: number): Promise<{ items: AlertItem[]; total?: number }> {
     return http
       .get<{ items: AlertItem[]; total?: number }>('/alerts', {
         params: { limit, offset },
       })
       .then((r) => r.data);
+  },
+
+  async dismissTriggered(symbol: string, kind?: string, fundingTime?: number): Promise<{ success: boolean; dismissed: number }> {
+    return http
+      .delete<{ success: boolean; dismissed: number }>(`/alerts/triggered/${encodeURIComponent(symbol)}`, {
+        params: {
+          ...(kind ? { kind } : {}),
+          ...(typeof fundingTime === 'number' ? { funding_time: fundingTime } : {}),
+        },
+      })
+      .then((r) => r.data);
+  },
+
+  async clearTriggered(): Promise<{ success: boolean; dismissed: number }> {
+    return http.delete<{ success: boolean; dismissed: number }>('/alerts/triggered').then((r) => r.data);
   },
 
   async logs(params: LogsQueryParams): Promise<{ items: LogItem[]; total?: number }> {

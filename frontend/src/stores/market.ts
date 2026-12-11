@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { api } from '@/api/http'
-import type { RateItem } from '@/api/http'
+import type { RateItem, TriggeredItem } from '@/api/http'
 
 export interface MarketStatus {
   funding_ws: string
@@ -12,7 +12,7 @@ export const useMarketStore = defineStore('market', () => {
   const rates = ref<Record<string, RateItem>>({})
   const status = ref<MarketStatus>({ funding_ws: 'connecting', stale: false })
   const lastTs = ref<number>(0)
-  const triggered = ref<RateItem[]>([])
+  const triggered = ref<TriggeredItem[]>([])
   const negThreshold = ref<number>(-2)
   const posThreshold = ref<number | null>(null)
 
@@ -74,6 +74,23 @@ export const useMarketStore = defineStore('market', () => {
     }
   }
 
+  async function dismissTriggered(item: TriggeredItem): Promise<void> {
+    await api.dismissTriggered(item.symbol, item.kind, item.funding_time)
+    triggered.value = triggered.value.filter(
+      (x) =>
+        !(
+          x.symbol === item.symbol &&
+          (item.kind === undefined || x.kind === item.kind) &&
+          (item.funding_time === undefined || x.funding_time === item.funding_time)
+        ),
+    )
+  }
+
+  async function clearTriggered(): Promise<void> {
+    await api.clearTriggered()
+    triggered.value = []
+  }
+
   function setThresholds(neg: number, pos: number | null): void {
     negThreshold.value = neg
     posThreshold.value = pos
@@ -106,6 +123,8 @@ export const useMarketStore = defineStore('market', () => {
     replaceRates,
     setStatus,
     fetchOverview,
+    dismissTriggered,
+    clearTriggered,
     setThresholds,
     allRates,
     totalCount,

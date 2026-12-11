@@ -20,7 +20,7 @@ class Settings(BaseSettings):
 
     # Build info
     GIT_SHA: str = "unknown"
-    VERSION: str = "1.2.4"
+    VERSION: str = "1.2.5"
 
     # Database
     DB_PATH: str = "data/db.sqlite"

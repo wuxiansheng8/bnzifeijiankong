@@ -129,29 +129,83 @@ class AlertsRepository:
     
     @staticmethod
     def get_breached_alerts(conn: sqlite3.Connection) -> List[dict]:
-        """Get all currently breached alerts (for overview display)"""
+        """Get all currently active breached alerts (for overview display; excludes expired cycles)."""
+        now_ms = int(time.time() * 1000)
         cursor = conn.execute("""
             SELECT * FROM alert_state
-            WHERE status = 'breached'
+            WHERE status = 'breached' AND funding_time > ?
             ORDER BY fired_at DESC
-        """)
+        """, (now_ms,))
         
         return [dict(row) for row in cursor.fetchall()]
 
     @staticmethod
     def get_all_states(conn: sqlite3.Connection, recovered_days: int = 7) -> List[dict]:
         """
-        Get all active breached alerts plus recent recovered states (within N days)
+        Get all active breached alerts plus recent recovered/dismissed states (within N days)
         for in-memory deduplication in evaluator loop.
         """
         cutoff_ts = int(time.time() * 1000) - (recovered_days * 86400 * 1000)
         cursor = conn.execute("""
             SELECT * FROM alert_state
             WHERE status = 'breached'
-               OR (status = 'recovered' AND updated_at >= ?)
+               OR (status IN ('recovered', 'dismissed', 'expired') AND updated_at >= ?)
         """, (cutoff_ts,))
         
         return [dict(row) for row in cursor.fetchall()]
+
+    @staticmethod
+    def expire_stale_breached(grace_sec: int = 60) -> int:
+        """
+        Mark breached alert_state rows whose funding_time has passed by at least grace_sec
+        as 'expired' (60s grace avoids sub-second clock skew at settlement boundary).
+        """
+        now_ms = int(time.time() * 1000)
+        cutoff_ft = now_ms - (grace_sec * 1000)
+        cursor = db_module.write_connection.execute("""
+            UPDATE alert_state
+            SET status = 'expired', updated_at = ?
+            WHERE status = 'breached' AND funding_time <= ?
+        """, (now_ms, cutoff_ft))
+        db_module.write_connection.commit()
+        if cursor.rowcount > 0:
+            logger.info(f"Expired {cursor.rowcount} stale breached alert_state rows")
+        return cursor.rowcount
+
+    @staticmethod
+    def dismiss_alert_state(symbol: str, kind: Optional[str] = None,
+                            funding_time: Optional[int] = None) -> int:
+        """
+        Mark breached alert_state row(s) as 'dismissed' (hides from UI while keeping
+        cycle deduplication intact so evaluator will not re-alert in the same cycle).
+        """
+        now = int(time.time() * 1000)
+        if kind is not None and funding_time is not None:
+            cursor = db_module.write_connection.execute("""
+                UPDATE alert_state
+                SET status = 'dismissed', updated_at = ?
+                WHERE symbol = ? AND kind = ? AND funding_time = ? AND status = 'breached'
+            """, (now, symbol, kind, funding_time))
+        else:
+            cursor = db_module.write_connection.execute("""
+                UPDATE alert_state
+                SET status = 'dismissed', updated_at = ?
+                WHERE symbol = ? AND status = 'breached'
+            """, (now, symbol))
+        db_module.write_connection.commit()
+        return cursor.rowcount
+
+    @staticmethod
+    def dismiss_all_breached() -> int:
+        """Mark all breached alert_state rows as 'dismissed' (clears overview card without re-alerting)."""
+        now = int(time.time() * 1000)
+        cursor = db_module.write_connection.execute("""
+            UPDATE alert_state
+            SET status = 'dismissed', updated_at = ?
+            WHERE status = 'breached'
+        """, (now,))
+        db_module.write_connection.commit()
+        return cursor.rowcount
     
     @staticmethod
     def get_pending_ok(conn: sqlite3.Connection, 

@@ -51,11 +51,11 @@ def test_v1_db_gets_updated_at_column_added_and_backfilled(tmp_path):
         assert eth_updated == 1700000500000
 
         ver = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        assert ver == 2
+        assert ver >= 2
 
         # Idempotent re-run should not raise
         db.init_schema(conn, "admin", "x")
         ver2 = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        assert ver2 == 2
+        assert ver2 == ver
     finally:
         conn.close()

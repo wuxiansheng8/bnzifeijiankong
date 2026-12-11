@@ -324,6 +324,46 @@ def init_schema(conn: sqlite3.Connection, web_user: str, web_pass_hash: str):
         conn.commit()
         logger.info("Schema version 2 applied successfully")
 
+    # Schema version 3: 幂等新增 settings.interval_thresholds 列（按 8h/4h/1h 独立配置告警开关与阈值）
+    if current_version < 3:
+        logger.info("Applying schema version 3 (settings.interval_thresholds)...")
+        import json
+        import time
+        from app.services.rules import DEFAULT_INTERVAL_THRESHOLDS
+
+        s_cols = {row[1] for row in conn.execute("PRAGMA table_info(settings)")}
+        if s_cols:
+            if "interval_thresholds" not in s_cols:
+                conn.execute("ALTER TABLE settings ADD COLUMN interval_thresholds TEXT")
+                logger.info("Added settings.interval_thresholds column")
+
+            # 为尚未填写 interval_thresholds 的配置行回填：8h 沿用老库的 neg/pos，4h/1h 使用默认值
+            row = conn.execute(
+                "SELECT neg_threshold, pos_threshold, interval_thresholds FROM settings WHERE id = 1"
+            ).fetchone()
+            if row and not row[2]:
+                seeded = {
+                    "8": {
+                        "enabled": True,
+                        "neg": float(row[0]) if row[0] is not None else -2.0,
+                        "pos": float(row[1]) if row[1] is not None else None,
+                    },
+                    "4": dict(DEFAULT_INTERVAL_THRESHOLDS["4"]),
+                    "1": dict(DEFAULT_INTERVAL_THRESHOLDS["1"]),
+                }
+                conn.execute(
+                    "UPDATE settings SET interval_thresholds = ? WHERE id = 1",
+                    (json.dumps(seeded),),
+                )
+                logger.info("Seeded settings.interval_thresholds from legacy thresholds + defaults")
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+            (3, int(time.time() * 1000), "Add settings.interval_thresholds for per-interval alert config"),
+        )
+        conn.commit()
+        logger.info("Schema version 3 applied successfully")
+
 
 async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
     """

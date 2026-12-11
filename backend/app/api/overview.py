@@ -45,6 +45,7 @@ async def get_overview(username: str = Depends(require_auth)):
             "mark": float(mark_val),
             "interval_hours": int(interval_val),
             "next_funding_time": int(next_ft),
+            "funding_time": int(row.get("funding_time", next_ft)),
             "kind": row.get("kind"),
             "status": row.get("status"),
             "fired_at": row.get("fired_at"),

@@ -13,7 +13,7 @@ import GlassCard from '@/components/GlassCard.vue'
 import Countdown from '@/components/Countdown.vue'
 import { useMarketStore } from '@/stores/market'
 import { useThemeStore } from '@/stores/theme'
-import { api, type RateItem, type FundingHistoryPoint } from '@/api/http'
+import { api, type RateItem, type TriggeredItem, type FundingHistoryPoint } from '@/api/http'
 
 echarts.use([LineChart, GridComponent, TooltipComponent, CanvasRenderer])
 
@@ -27,6 +27,22 @@ const searchQuery = ref<string>('')
 const rateSortOrder = ref<RateSortOrder>('asc')
 const DEFAULT_VISIBLE_ROWS = 50
 const showAll = reactive<Record<TabKey, boolean>>({ all: false, '1': false, '4': false, '8': false })
+
+const clearingTriggered = ref<boolean>(false)
+
+async function handleClearTriggered(): Promise<void> {
+  if (clearingTriggered.value || marketStore.triggered.length === 0) return
+  clearingTriggered.value = true
+  try {
+    await marketStore.clearTriggered()
+  } finally {
+    clearingTriggered.value = false
+  }
+}
+
+async function handleDismissTriggered(item: TriggeredItem): Promise<void> {
+  await marketStore.dismissTriggered(item)
+}
 
 function toggleRateSort(): void {
   rateSortOrder.value = rateSortOrder.value === 'asc' ? 'desc' : 'asc'
@@ -242,7 +258,18 @@ onUnmounted(() => {
   <div class="overview-page">
     <GlassCard title="已触发告警" class="triggered-card">
       <template #extra>
-        <span class="alert-count-badge">{{ marketStore.triggeredCount }}</span>
+        <div class="triggered-extra">
+          <button
+            v-if="marketStore.triggered.length > 0"
+            type="button"
+            class="clear-triggered-btn"
+            :disabled="clearingTriggered"
+            @click="handleClearTriggered"
+          >
+            {{ clearingTriggered ? '清空中...' : '清空' }}
+          </button>
+          <span class="alert-count-badge">{{ marketStore.triggeredCount }}</span>
+        </div>
       </template>
 
       <div v-if="marketStore.triggered.length === 0" class="empty-state">
@@ -253,7 +280,7 @@ onUnmounted(() => {
       <div v-else class="triggered-list">
         <div
           v-for="(item, idx) in marketStore.triggered"
-          :key="`${item.symbol}-${item.next_funding_time ?? idx}`"
+          :key="`${item.symbol}-${item.kind ?? ''}-${item.funding_time ?? idx}`"
           class="triggered-row"
           @click="openDrawer(item.symbol)"
         >
@@ -271,6 +298,15 @@ onUnmounted(() => {
             <span class="channel-badge"><span class="dot-ok" />TG</span>
             <span class="channel-badge"><span class="dot-ok" />电话</span>
           </span>
+          <button
+            type="button"
+            class="dismiss-row-btn"
+            title="从已触发告警中移除（本结算周期不再重复提醒）"
+            aria-label="移除告警"
+            @click.stop="handleDismissTriggered(item)"
+          >
+            ×
+          </button>
         </div>
       </div>
     </GlassCard>
@@ -383,6 +419,34 @@ onUnmounted(() => {
   gap: 14px;
 }
 
+.triggered-extra {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.clear-triggered-btn {
+  padding: 3px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--glass-border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.clear-triggered-btn:hover:not(:disabled) {
+  color: #ef4444;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.clear-triggered-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .alert-count-badge {
   display: inline-flex;
   align-items: center;
@@ -425,13 +489,35 @@ onUnmounted(() => {
 
 .triggered-row {
   display: grid;
-  grid-template-columns: 1.4fr 1fr 0.6fr 1fr 1fr 0.8fr 1fr;
+  grid-template-columns: 1.4fr 1fr 0.6fr 1fr 1fr 0.8fr 1fr 28px;
   align-items: center;
   gap: 10px;
   padding: 9px 10px;
   border-radius: 10px;
   cursor: pointer;
   transition: background-color 0.16s ease;
+}
+
+.dismiss-row-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.dismiss-row-btn:hover {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(239, 68, 68, 0.35);
 }
 
 .triggered-row:hover {

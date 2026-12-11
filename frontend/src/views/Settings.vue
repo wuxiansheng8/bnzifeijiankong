@@ -20,39 +20,59 @@
         />
       </GlassCard>
 
-      <!-- ② 告警阈值 -->
-      <GlassCard title="告警阈值">
-        <n-form label-placement="left" label-width="130" class="settings-form">
-          <n-form-item label="负费率阈值">
-            <n-input-number
-              v-model:value="settingsForm.neg_threshold"
-              :step="0.1"
-              :precision="2"
-              class="threshold-input"
-              placeholder="默认 -2"
-            >
-              <template #suffix>%</template>
-            </n-input-number>
-          </n-form-item>
+      <!-- ② 告警阈值（按周期独立配置） -->
+      <GlassCard title="告警阈值（按周期配置）">
+        <div class="threshold-matrix">
+          <div class="threshold-matrix-head">
+            <span>周期</span>
+            <span>告警开关</span>
+            <span>负费率阈值（≤）</span>
+            <span>正费率阈值（≥）</span>
+          </div>
 
-          <n-form-item label="正费率阈值">
-            <div class="field-with-hint">
+          <div
+            v-for="row in intervalRows"
+            :key="row.key"
+            class="threshold-matrix-row"
+            :class="{ disabled: !settingsForm.interval_thresholds[row.key].enabled }"
+          >
+            <span class="interval-label">{{ row.label }}</span>
+            <div class="switch-cell">
+              <n-switch v-model:value="settingsForm.interval_thresholds[row.key].enabled" />
+              <span class="switch-state">
+                {{ settingsForm.interval_thresholds[row.key].enabled ? '开' : '关' }}
+              </span>
+            </div>
+            <div>
               <n-input-number
-                v-model:value="settingsForm.pos_threshold"
-                :step="0.1"
+                v-model:value="settingsForm.interval_thresholds[row.key].neg"
+                :step="0.05"
                 :precision="2"
                 clearable
+                :disabled="!settingsForm.interval_thresholds[row.key].enabled"
                 class="threshold-input"
-                placeholder="留空表示关闭"
+                placeholder="留空关闭"
               >
                 <template #suffix>%</template>
               </n-input-number>
-              <span class="muted-hint">留空表示关闭正费率告警</span>
             </div>
-          </n-form-item>
-        </n-form>
+            <div>
+              <n-input-number
+                v-model:value="settingsForm.interval_thresholds[row.key].pos"
+                :step="0.05"
+                :precision="2"
+                clearable
+                :disabled="!settingsForm.interval_thresholds[row.key].enabled"
+                class="threshold-input"
+                placeholder="留空关闭"
+              >
+                <template #suffix>%</template>
+              </n-input-number>
+            </div>
+          </div>
+        </div>
         <div class="muted-note">
-          按各交易对自身结算周期（1h/4h/8h）冷却，每个周期只报 1 次
+          每个结算周期可独立开关与设置正/负费率阈值（留空表示关闭该方向）；按各交易对自身结算周期冷却，每个周期只报 1 次
         </div>
       </GlassCard>
 
@@ -271,9 +291,16 @@ import {
   type PermissionsResult,
 } from '@/api/http';
 
+type IntervalKey = '8' | '4' | '1';
+
+interface IntervalThresholdConfig {
+  enabled: boolean;
+  neg: number | null;
+  pos: number | null;
+}
+
 interface SettingsFormState {
-  neg_threshold: number;
-  pos_threshold: number | null;
+  interval_thresholds: Record<IntervalKey, IntervalThresholdConfig>;
   tg_enabled: boolean;
   tg_bot_token: string;
   tg_chat_id: string;
@@ -283,6 +310,12 @@ interface SettingsFormState {
   dnd_start: string | null;
   dnd_end: string | null;
 }
+
+const intervalRows: { key: IntervalKey; label: string }[] = [
+  { key: '8', label: '8 小时' },
+  { key: '4', label: '4 小时' },
+  { key: '1', label: '1 小时' },
+];
 
 interface AccountFormState {
   label: string;
@@ -314,8 +347,11 @@ const savingAccount = ref(false);
 const testResult = ref<PermissionsResult | null>(null);
 
 const settingsForm = reactive<SettingsFormState>({
-  neg_threshold: -2,
-  pos_threshold: null,
+  interval_thresholds: {
+    '8': { enabled: true, neg: -2, pos: null },
+    '4': { enabled: true, neg: -1, pos: null },
+    '1': { enabled: false, neg: -0.25, pos: null },
+  },
   tg_enabled: false,
   tg_bot_token: '',
   tg_chat_id: '',
@@ -382,8 +418,13 @@ function formatTimestamp(ts: number | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function parsePermissions(raw: string | null): Partial<PermissionsResult> | null {
+function parsePermissions(
+  raw: PermissionsResult | string | null | undefined,
+): Partial<PermissionsResult> | null {
   if (!raw) return null;
+  if (typeof raw === 'object') {
+    return raw as Partial<PermissionsResult>;
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed === 'object' && parsed !== null) {
@@ -395,7 +436,7 @@ function parsePermissions(raw: string | null): Partial<PermissionsResult> | null
   }
 }
 
-function getPermissionBadge(raw: string | null): {
+function getPermissionBadge(raw: PermissionsResult | string | null | undefined): {
   type: 'default' | 'success' | 'warning' | 'error';
   label: string;
   tooltip: string;
@@ -445,6 +486,15 @@ const permissionAlerts = computed<PermissionAlertItem[]>(() => {
   if (!res) return [];
 
   const alerts: PermissionAlertItem[] = [];
+
+  // 若检测直接失败（例如 Key 错误、IP 被拒、网络异常），优先展示后端真实错误信息
+  if (!res.valid && Array.isArray(res.messages) && res.messages.length > 0) {
+    for (const msg of res.messages) {
+      alerts.push({ type: 'error', text: msg });
+    }
+    return alerts;
+  }
+
   if (res.enableReading === false) {
     alerts.push({ type: 'error', text: '缺少查询权限，无法工作' });
   }
@@ -467,15 +517,17 @@ const permissionAlerts = computed<PermissionAlertItem[]>(() => {
     alerts.push({ type: 'warning', text: '建议绑定 IP 白名单' });
   }
 
-  const isAllSafe =
-    res.enableReading === true &&
-    res.enableFutures === true &&
-    res.enableWithdrawals === false &&
-    res.enableSpotAndMarginTrading === false &&
-    res.ipRestrict === true;
-
-  if (isAllSafe) {
-    alerts.push({ type: 'success', text: '检测通过' });
+  if (res.valid) {
+    const isAllSafe =
+      res.enableReading === true &&
+      res.enableFutures === true &&
+      res.enableWithdrawals === false &&
+      res.enableSpotAndMarginTrading === false &&
+      res.ipRestrict === true;
+    alerts.push({
+      type: 'success',
+      text: isAllSafe ? '检测通过' : '基础权限可用（请留意上方安全提醒）',
+    });
   }
 
   return alerts;
@@ -615,8 +667,27 @@ async function fetchSettings(): Promise<void> {
   loadingSettings.value = true;
   try {
     const data = await api.settings();
-    settingsForm.neg_threshold = asNumber(data.neg_threshold, -2);
-    settingsForm.pos_threshold = asNullableNumber(data.pos_threshold);
+    const rawIt =
+      data.interval_thresholds && typeof data.interval_thresholds === 'object'
+        ? (data.interval_thresholds as Record<string, Record<string, unknown>>)
+        : null;
+    const defaults: Record<IntervalKey, IntervalThresholdConfig> = {
+      '8': { enabled: true, neg: asNumber(data.neg_threshold, -2), pos: asNullableNumber(data.pos_threshold) },
+      '4': { enabled: true, neg: -1, pos: null },
+      '1': { enabled: false, neg: -0.25, pos: null },
+    };
+    for (const k of ['8', '4', '1'] as IntervalKey[]) {
+      const item = rawIt?.[k];
+      if (item && typeof item === 'object') {
+        settingsForm.interval_thresholds[k] = {
+          enabled: asBoolean(item.enabled, defaults[k].enabled),
+          neg: asNullableNumber(item.neg),
+          pos: asNullableNumber(item.pos),
+        };
+      } else {
+        settingsForm.interval_thresholds[k] = { ...defaults[k] };
+      }
+    }
     settingsForm.tg_enabled = asBoolean(data.tg_enabled, false);
     settingsForm.tg_bot_token = '';
     settingsForm.tg_chat_id = asString(data.tg_chat_id, '');
@@ -653,6 +724,21 @@ function openEditModal(row: AccountItem): void {
 async function handleTestAccount(): Promise<void> {
   const key = accountForm.api_key.trim();
   const secret = accountForm.api_secret.trim();
+
+  // 编辑已有账户且未填新 Key/Secret 时，直接用服务端已保存的加密凭据重测并回写权限状态
+  if (editingAccount.value && !key && !secret) {
+    testingAccount.value = true;
+    try {
+      testResult.value = await api.testSavedAccount(editingAccount.value.id);
+      await fetchAccounts();
+    } catch (err: unknown) {
+      message.error(getErrorMessage(err, '检测账户权限失败'));
+    } finally {
+      testingAccount.value = false;
+    }
+    return;
+  }
+
   if (!key || !secret) {
     message.warning('请填写 API Key 和 API Secret 后再检测');
     return;
@@ -691,6 +777,7 @@ async function handleSaveAccount(): Promise<void> {
       const payload: AccountUpdatePayload = { label };
       if (key) payload.api_key = key;
       if (secret) payload.api_secret = secret;
+      if (testResult.value) payload.permissions = testResult.value;
       await api.updateAccount(editingAccount.value.id, payload);
       message.success('账户已更新');
     } else {
@@ -698,6 +785,7 @@ async function handleSaveAccount(): Promise<void> {
         label,
         api_key: key,
         api_secret: secret,
+        permissions: testResult.value ?? undefined,
       });
       message.success('账户已添加');
     }
@@ -713,10 +801,10 @@ async function handleSaveAccount(): Promise<void> {
 async function handleToggleAccount(row: AccountItem, enabled: boolean): Promise<void> {
   togglingAccountId.value = row.id;
   try {
-    const updated = await api.updateAccount(row.id, { enabled });
+    await api.updateAccount(row.id, { enabled });
     const idx = accounts.value.findIndex((item) => item.id === row.id);
     if (idx !== -1) {
-      accounts.value[idx] = updated;
+      accounts.value[idx] = { ...accounts.value[idx], enabled };
     }
     message.success(enabled ? '账户已启用' : '账户已停用');
   } catch (err: unknown) {
@@ -790,8 +878,11 @@ async function handleSaveSettings(): Promise<void> {
   savingSettings.value = true;
   try {
     const payload: Record<string, unknown> = {
-      neg_threshold: settingsForm.neg_threshold,
-      pos_threshold: settingsForm.pos_threshold,
+      interval_thresholds: {
+        '8': { ...settingsForm.interval_thresholds['8'] },
+        '4': { ...settingsForm.interval_thresholds['4'] },
+        '1': { ...settingsForm.interval_thresholds['1'] },
+      },
       tg_enabled: settingsForm.tg_enabled,
       tg_chat_id: settingsForm.tg_chat_id.trim(),
       flashduty_enabled: settingsForm.flashduty_enabled,
@@ -847,6 +938,76 @@ onMounted(() => {
 
 .threshold-input {
   width: 220px;
+}
+
+.threshold-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.threshold-matrix-head,
+.threshold-matrix-row {
+  display: grid;
+  grid-template-columns: 90px 100px minmax(140px, 210px) minmax(140px, 210px);
+  align-items: center;
+  gap: 14px;
+  padding: 6px 8px;
+}
+
+.threshold-matrix-head {
+  font-size: 12px;
+  color: var(--text-2);
+  border-bottom: 1px solid var(--glass-border);
+  padding-bottom: 8px;
+}
+
+.threshold-matrix-row {
+  border-radius: 10px;
+  transition: opacity 0.16s ease, background-color 0.16s ease;
+}
+
+.threshold-matrix-row:hover {
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.threshold-matrix-row.disabled .interval-label,
+.threshold-matrix-row.disabled .switch-state {
+  opacity: 0.6;
+}
+
+.interval-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.switch-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.switch-state {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.threshold-input {
+  width: 100%;
+}
+
+@media (max-width: 720px) {
+  .threshold-matrix-head {
+    display: none;
+  }
+
+  .threshold-matrix-row {
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    padding: 10px;
+    border: 1px solid var(--glass-border);
+  }
 }
 
 .field-with-hint {
