@@ -9,10 +9,13 @@ class AlertMessage:
     rate: float
     interval_hours: int
     threshold: float
-    kind: str  # neg | pos
-    alert_type: str  # breach_neg | breach_pos | recover
+    kind: str  # neg | pos | up | down
+    alert_type: str  # breach_neg | breach_pos | recover | price_pump | price_dump
     funding_time: int
     created_at: int
+    window_minutes: int = 0
+    base_price: float = 0.0
+    current_price: float = 0.0
 
 
 @dataclass

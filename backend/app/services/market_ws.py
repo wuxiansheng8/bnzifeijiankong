@@ -7,6 +7,7 @@ from app.services.binance.ws import BinanceWebSocketClient
 from app.services.binance.rest import BinanceRESTClient
 from app.services.binance.parser import parse_mark_price_stream, parse_premium_index
 from app.services.registry import registry
+from app.services.price_window import price_window_store
 from app.services.broadcaster import broadcaster
 from app.db import execute_write
 from app.repository.funding_repo import FundingRepository
@@ -76,8 +77,9 @@ class MarketWebSocketService:
             
             self.interval_map = new_interval_map
             
-            # Prune delisted / SETTLING / non-whitelist symbols from registry
+            # Prune delisted / SETTLING / non-whitelist symbols from registry and price window
             removed = registry.prune_except(usdt_symbols)
+            price_window_store.prune_except(usdt_symbols)
             if removed > 0:
                 logger.info(f"Pruned {removed} non-whitelist/delisted symbols from registry")
             
@@ -152,7 +154,8 @@ class MarketWebSocketService:
             # Parse mark price data
             parsed = parse_mark_price_stream(data)
             
-            # Update registry (strict USDT PERPETUAL TRADING whitelist)
+            # Update registry & sliding price window (strict USDT PERPETUAL TRADING whitelist)
+            now_ms = int(time.time() * 1000)
             updates = []
             for item in parsed:
                 symbol = item["symbol"]
@@ -167,6 +170,7 @@ class MarketWebSocketService:
                     funding_time=item["funding_time"],
                     interval_hours=interval_hours
                 )
+                price_window_store.record(symbol, item["mark"], now_ms)
                 
                 updates.append({
                     "symbol": symbol,
@@ -215,6 +219,7 @@ class MarketWebSocketService:
                             funding_time=item["funding_time"],
                             interval_hours=interval_hours
                         )
+                        price_window_store.record(symbol, item["mark"], now)
                         
                         updates.append({
                             "symbol": symbol,

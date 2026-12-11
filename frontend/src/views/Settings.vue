@@ -76,6 +76,83 @@
         </div>
       </GlassCard>
 
+      <!-- ②-B 价格异动告警 -->
+      <GlassCard title="价格异动告警">
+        <n-form label-placement="left" label-width="140" class="settings-form">
+          <n-form-item label="启用价格异动监控">
+            <n-switch v-model:value="settingsForm.price_alert_config.enabled" />
+          </n-form-item>
+
+          <n-form-item label="观察时间窗口">
+            <div class="field-with-hint">
+              <n-input-number
+                v-model:value="settingsForm.price_alert_config.window_minutes"
+                :min="1"
+                :max="1440"
+                :step="5"
+                :disabled="!settingsForm.price_alert_config.enabled"
+                class="threshold-input"
+              >
+                <template #suffix>分钟</template>
+              </n-input-number>
+              <span class="muted-hint">计算口径：(当前标记价 − N 分钟前价格) ÷ N 分钟前价格</span>
+            </div>
+          </n-form-item>
+
+          <n-form-item label="涨幅阈值（≥）">
+            <div class="field-with-hint">
+              <n-input-number
+                v-model:value="settingsForm.price_alert_config.up_threshold"
+                :min="0.1"
+                :step="1"
+                :precision="2"
+                clearable
+                :disabled="!settingsForm.price_alert_config.enabled"
+                class="threshold-input"
+                placeholder="留空关闭"
+              >
+                <template #suffix>%</template>
+              </n-input-number>
+              <span class="muted-hint">留空表示关闭暴涨告警</span>
+            </div>
+          </n-form-item>
+
+          <n-form-item label="跌幅阈值（≤）">
+            <div class="field-with-hint">
+              <n-input-number
+                v-model:value="settingsForm.price_alert_config.down_threshold"
+                :max="-0.1"
+                :step="1"
+                :precision="2"
+                clearable
+                :disabled="!settingsForm.price_alert_config.enabled"
+                class="threshold-input"
+                placeholder="留空关闭"
+              >
+                <template #suffix>%</template>
+              </n-input-number>
+              <span class="muted-hint">负数，例如 -30 表示跌 30%；留空关闭暴跌告警</span>
+            </div>
+          </n-form-item>
+
+          <n-form-item label="重复提醒间隔">
+            <div class="field-with-hint">
+              <n-input-number
+                v-model:value="settingsForm.price_alert_config.cooldown_minutes"
+                :min="1"
+                :max="1440"
+                :step="1"
+                :disabled="!settingsForm.price_alert_config.enabled"
+                class="threshold-input"
+              >
+                <template #suffix>分钟</template>
+              </n-input-number>
+              <span class="muted-hint">持续暴涨/暴跌时每隔 N 分钟再次推送 TG 与电话</span>
+            </div>
+          </n-form-item>
+        </n-form>
+      </GlassCard>
+
       <!-- ③ Telegram -->
       <GlassCard title="Telegram">
         <template #extra>
@@ -299,8 +376,17 @@ interface IntervalThresholdConfig {
   pos: number | null;
 }
 
+interface PriceAlertFormConfig {
+  enabled: boolean;
+  window_minutes: number;
+  up_threshold: number | null;
+  down_threshold: number | null;
+  cooldown_minutes: number;
+}
+
 interface SettingsFormState {
   interval_thresholds: Record<IntervalKey, IntervalThresholdConfig>;
+  price_alert_config: PriceAlertFormConfig;
   tg_enabled: boolean;
   tg_bot_token: string;
   tg_chat_id: string;
@@ -351,6 +437,13 @@ const settingsForm = reactive<SettingsFormState>({
     '8': { enabled: true, neg: -2, pos: null },
     '4': { enabled: true, neg: -1, pos: null },
     '1': { enabled: false, neg: -0.25, pos: null },
+  },
+  price_alert_config: {
+    enabled: false,
+    window_minutes: 30,
+    up_threshold: 30,
+    down_threshold: -30,
+    cooldown_minutes: 5,
   },
   tg_enabled: false,
   tg_bot_token: '',
@@ -677,6 +770,19 @@ async function fetchSettings(): Promise<void> {
         settingsForm.interval_thresholds[k] = { ...defaults[k] };
       }
     }
+    const rawPriceCfg =
+      data.price_alert_config && typeof data.price_alert_config === 'object'
+        ? (data.price_alert_config as Record<string, unknown>)
+        : null;
+    if (rawPriceCfg) {
+      settingsForm.price_alert_config = {
+        enabled: asBoolean(rawPriceCfg.enabled, false),
+        window_minutes: asNumber(rawPriceCfg.window_minutes, 30),
+        up_threshold: asNullableNumber(rawPriceCfg.up_threshold),
+        down_threshold: asNullableNumber(rawPriceCfg.down_threshold),
+        cooldown_minutes: asNumber(rawPriceCfg.cooldown_minutes, 5),
+      };
+    }
     settingsForm.tg_enabled = asBoolean(data.tg_enabled, false);
     settingsForm.tg_bot_token = '';
     settingsForm.tg_chat_id = asString(data.tg_chat_id, '');
@@ -884,6 +990,7 @@ async function handleSaveSettings(): Promise<void> {
         '4': { ...settingsForm.interval_thresholds['4'] },
         '1': { ...settingsForm.interval_thresholds['1'] },
       },
+      price_alert_config: { ...settingsForm.price_alert_config },
       tg_enabled: settingsForm.tg_enabled,
       tg_chat_id: settingsForm.tg_chat_id.trim(),
       flashduty_enabled: settingsForm.flashduty_enabled,

@@ -4,6 +4,7 @@ from loguru import logger
 import app.db as db_module
 from app.repository.funding_repo import FundingRepository
 from app.repository.alerts_repo import AlertsRepository
+from app.repository.price_alerts_repo import PriceAlertsRepository
 from app.repository.trades_repo import TradesRepository
 
 
@@ -50,6 +51,7 @@ class HousekeepingService:
                 AlertsRepository.cleanup_old(days=90)
                 TradesRepository.cleanup_old(days=90)
                 AlertsRepository.cleanup_old_states(days=7)
+                PriceAlertsRepository.cleanup_old(days=7)
                 
                 # WAL checkpoint to truncate WAL file
                 db_module.write_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")

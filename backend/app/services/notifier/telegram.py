@@ -74,7 +74,19 @@ class TelegramNotifier:
         symbol_esc = html.escape(msg.symbol)
         
         # Format message based on alert type
-        if msg.alert_type in ["breach_neg", "breach_pos"]:
+        if msg.alert_type in ("price_pump", "price_dump"):
+            is_pump = msg.alert_type == "price_pump"
+            emoji = "🚀" if is_pump else "🔻"
+            label = "价格暴涨异动" if is_pump else "价格暴跌异动"
+            sign = "+" if msg.rate > 0 else ""
+            text = (
+                f"{emoji} <b>{label}</b>\n\n"
+                f"交易对: <code>{symbol_esc}</code>\n"
+                f"{msg.window_minutes}分钟涨跌幅: <b>{sign}{msg.rate:.2f}%</b>\n"
+                f"触发阈值: {msg.threshold:+.2f}%\n"
+                f"价格变化: {msg.base_price:g} → <b>{msg.current_price:g}</b> USDT"
+            )
+        elif msg.alert_type in ["breach_neg", "breach_pos"]:
             direction = "负" if msg.kind == "neg" else "正"
             emoji = "🔴" if msg.kind == "neg" else "🟢"
             

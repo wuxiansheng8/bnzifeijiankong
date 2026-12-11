@@ -382,6 +382,59 @@ def init_schema(conn: sqlite3.Connection, web_user: str, web_pass_hash: str):
         conn.commit()
         logger.info("Schema version 4 applied successfully")
 
+    # Schema version 5: 价格异动监控（settings.price_alert_config + price_alert_state 表）
+    if current_version < 5:
+        logger.info("Applying schema version 5 (price alert config & state)...")
+        import json
+        import time
+
+        default_price_cfg = {
+            "enabled": False,
+            "window_minutes": 30,
+            "up_threshold": 30.0,
+            "down_threshold": -30.0,
+            "cooldown_minutes": 5,
+        }
+
+        s_cols = {row[1] for row in conn.execute("PRAGMA table_info(settings)")}
+        if s_cols:
+            if "price_alert_config" not in s_cols:
+                conn.execute("ALTER TABLE settings ADD COLUMN price_alert_config TEXT")
+                logger.info("Added settings.price_alert_config column")
+
+            row = conn.execute(
+                "SELECT price_alert_config FROM settings WHERE id = 1"
+            ).fetchone()
+            if row and not row[0]:
+                conn.execute(
+                    "UPDATE settings SET price_alert_config = ? WHERE id = 1",
+                    (json.dumps(default_price_cfg),),
+                )
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS price_alert_state (
+                symbol TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'triggered',
+                window_minutes INTEGER NOT NULL,
+                base_price REAL NOT NULL,
+                trigger_price REAL NOT NULL,
+                change_pct REAL NOT NULL,
+                threshold REAL NOT NULL,
+                fired_at INTEGER NOT NULL,
+                dismissed_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (symbol, direction)
+            )
+        """)
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+            (5, int(time.time() * 1000), "Add price alert config and price_alert_state table"),
+        )
+        conn.commit()
+        logger.info("Schema version 5 applied successfully")
+
 
 async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
     """

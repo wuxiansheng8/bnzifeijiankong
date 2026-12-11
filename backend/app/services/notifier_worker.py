@@ -115,29 +115,39 @@ class NotifierWorkerService:
             alert_msg = AlertMessage(
                 symbol=message["symbol"],
                 rate=message["rate"],
-                interval_hours=message["interval_hours"],
+                interval_hours=message.get("interval_hours", 0),
                 threshold=message["threshold"],
                 kind=message["kind"],
                 alert_type=message["alert_type"],
-                funding_time=message["funding_time"],
-                created_at=message["created_at"]
+                funding_time=message.get("funding_time", 0),
+                created_at=message["created_at"],
+                window_minutes=message.get("window_minutes", 0),
+                base_price=message.get("base_price", 0.0),
+                current_price=message.get("current_price", 0.0),
             )
             
             # Send to Telegram if queued
             if channels.get("telegram") == "queued":
                 await self.send_telegram(alert_msg)
             
-            # Send to FlashDuty if queued (breach only)
-            if channels.get("flashduty") == "queued" and msg_type == "breach":
+            # Send to FlashDuty if queued (breach or price anomaly)
+            if channels.get("flashduty") == "queued" and msg_type in ("breach", "price_anomaly"):
                 result = await self.send_flashduty(alert_msg)
                 
                 # Schedule 20s Ok task if Critical sent successfully
                 if result:
-                    self.schedule_ok_task(
-                        message["symbol"],
-                        message["kind"],
-                        message["funding_time"]
-                    )
+                    if msg_type == "price_anomaly":
+                        self.schedule_price_ok_task(
+                            message["symbol"],
+                            message["kind"],
+                            message["created_at"],
+                        )
+                    else:
+                        self.schedule_ok_task(
+                            message["symbol"],
+                            message["kind"],
+                            message["funding_time"]
+                        )
         
         except Exception as e:
             logger.error(f"Message processing error: {e}")
@@ -285,6 +295,35 @@ class NotifierWorkerService:
         except Exception as e:
             logger.error(f"FlashDuty Ok send error: {e} - ok_sent remains 0 for retry")
     
+    def schedule_price_ok_task(self, symbol: str, kind: str, created_at: int):
+        """Schedule 20s delay Ok task for a price anomaly FlashDuty Critical alert."""
+        task_key = f"price:{symbol}:{kind}:{created_at}"
+        with get_read_conn(config.DB_PATH) as conn:
+            settings = SettingsRepository.get(conn)
+            delay = settings.get("fd_ok_delay_sec", 20) if settings else 20
+
+        async def _delayed():
+            try:
+                await asyncio.sleep(delay)
+                with get_read_conn(config.DB_PATH) as conn:
+                    st = SettingsRepository.get(conn)
+                if not st or not st.get("flashduty_key_enc"):
+                    return
+                key = self.cipher.decrypt(st["flashduty_key_enc"], st["flashduty_key_nonce"])
+                notifier = FlashDutyNotifier(key)
+                try:
+                    await notifier.send_price_ok(symbol, kind, created_at)
+                finally:
+                    await notifier.close()
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.error(f"Price FlashDuty Ok error: {e}")
+            finally:
+                self.ok_tasks.pop(task_key, None)
+
+        self.ok_tasks[task_key] = asyncio.create_task(_delayed())
+
     async def stop(self):
         """Stop notifier worker"""
         self.running = False

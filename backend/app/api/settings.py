@@ -10,6 +10,7 @@ from app.api.auth import require_auth
 from app.repository.settings_repo import SettingsRepository
 from app.security import AESCipher
 from app.services.rules import normalize_interval_thresholds
+from app.services.price_window import normalize_price_alert_config
 
 
 router = APIRouter()
@@ -22,10 +23,19 @@ class IntervalThresholdItem(BaseModel):
     pos: Optional[float] = None
 
 
+class PriceAlertConfigItem(BaseModel):
+    enabled: bool = False
+    window_minutes: int = 30
+    up_threshold: Optional[float] = 30.0
+    down_threshold: Optional[float] = -30.0
+    cooldown_minutes: int = 5
+
+
 class SettingsResponse(BaseModel):
     neg_threshold: float
     pos_threshold: Optional[float]
     interval_thresholds: Dict[str, IntervalThresholdItem]
+    price_alert_config: PriceAlertConfigItem
     recovery_ratio: float
     tg_enabled: bool
     tg_chat_id: Optional[str]
@@ -43,6 +53,7 @@ class SettingsUpdate(BaseModel):
     neg_threshold: Optional[float] = None
     pos_threshold: Optional[float] = None
     interval_thresholds: Optional[Dict[str, IntervalThresholdItem]] = None
+    price_alert_config: Optional[PriceAlertConfigItem] = None
     recovery_ratio: Optional[float] = None
     tg_enabled: Optional[bool] = None
     tg_bot_token: Optional[str] = None
@@ -92,11 +103,13 @@ async def get_settings(username: str = Depends(require_auth)):
         fallback_neg=settings["neg_threshold"],
         fallback_pos=settings.get("pos_threshold"),
     )
+    price_alert_config = normalize_price_alert_config(settings.get("price_alert_config"))
 
     return {
         "neg_threshold": settings["neg_threshold"],
         "pos_threshold": settings.get("pos_threshold"),
         "interval_thresholds": interval_thresholds,
+        "price_alert_config": price_alert_config,
         "recovery_ratio": settings["recovery_ratio"],
         "tg_enabled": bool(settings["tg_enabled"]),
         "tg_chat_id": settings.get("tg_chat_id"),
@@ -137,6 +150,9 @@ async def update_settings(req: SettingsUpdate, username: str = Depends(require_a
             if cfg_8h.get("neg") is not None:
                 updates["neg_threshold"] = cfg_8h["neg"]
             updates["pos_threshold"] = cfg_8h.get("pos")
+    if "price_alert_config" in req.model_fields_set and req.price_alert_config is not None:
+        normalized_price = normalize_price_alert_config(req.price_alert_config.model_dump())
+        updates["price_alert_config"] = json.dumps(normalized_price)
     if "recovery_ratio" in req.model_fields_set:
         updates["recovery_ratio"] = req.recovery_ratio
     if "tg_enabled" in req.model_fields_set:

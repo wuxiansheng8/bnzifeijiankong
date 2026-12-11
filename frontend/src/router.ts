@@ -20,6 +20,11 @@ const router = createRouter({
           meta: { title: '资费监控' },
         },
         {
+          path: 'price-alerts',
+          component: () => import('@/views/PriceAlerts.vue'),
+          meta: { title: '价格异动' },
+        },
+        {
           path: 'positions',
           component: () => import('@/views/Positions.vue'),
           meta: { title: '仓位与订单' },

@@ -54,18 +54,21 @@ def temp_master_key():
 
 @pytest.fixture(autouse=True)
 def clean_registry():
-    """Reset global MarketRegistry singleton between tests to prevent cross-test state leakage."""
+    """Reset global MarketRegistry & PriceWindowStore singletons between tests."""
     from app.services.registry import registry
+    from app.services.price_window import price_window_store
 
     with registry._lock:
         registry._rates.clear()
         registry._stale = False
         registry._last_update = 0
+    price_window_store.clear()
     yield
     with registry._lock:
         registry._rates.clear()
         registry._stale = False
         registry._last_update = 0
+    price_window_store.clear()
 
 
 @pytest.fixture

@@ -42,11 +42,12 @@ def test_schema_v4_migration_adds_mark_column_to_legacy_funding_history(tmp_path
         assert row[0] == -0.02
         assert row[1] is None
 
-        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 4
+        ver = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+        assert ver >= 4
 
         # Idempotent re-run
         db_module.init_schema(conn, "admin", "x")
-        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 4
+        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == ver
     finally:
         conn.close()
 

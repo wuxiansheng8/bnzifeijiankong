@@ -18,6 +18,7 @@ interface NavItem {
 
 const navItems: NavItem[] = [
   { label: '资费监控', to: '/overview' },
+  { label: '价格异动', to: '/price-alerts' },
   { label: '仓位与订单', to: '/positions' },
   { label: '全局设置', to: '/settings' },
   { label: '日志', to: '/logs' },

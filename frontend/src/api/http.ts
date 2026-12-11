@@ -142,6 +142,44 @@ export interface FundingHistoryPoint {
   mark?: number | null;
 }
 
+export interface PriceAlertConfig {
+  enabled: boolean;
+  window_minutes: number;
+  up_threshold: number | null;
+  down_threshold: number | null;
+  cooldown_minutes: number;
+}
+
+export interface PriceTriggeredItem {
+  symbol: string;
+  direction: 'up' | 'down';
+  window_minutes: number;
+  base_price: number;
+  trigger_price: number;
+  current_price: number;
+  change_pct: number;
+  live_change_pct: number;
+  threshold: number;
+  fired_at: number;
+}
+
+export interface PriceMarketItem {
+  symbol: string;
+  mark: number;
+  rate: number;
+  interval_hours: number;
+  base_price: number | null;
+  change_pct: number | null;
+}
+
+export interface PriceOverviewResponse {
+  triggered: PriceTriggeredItem[];
+  items: PriceMarketItem[];
+  config: PriceAlertConfig;
+  window_minutes: number;
+  updated_at: number;
+}
+
 const http = axios.create({
   baseURL: '/api',
   timeout: 15000,
@@ -276,6 +314,26 @@ export const api = {
 
   async clearTriggered(): Promise<{ success: boolean; dismissed: number }> {
     return http.delete<{ success: boolean; dismissed: number }>('/alerts/triggered').then((r) => r.data);
+  },
+
+  async priceAlertsOverview(windowMinutes?: number): Promise<PriceOverviewResponse> {
+    return http
+      .get<PriceOverviewResponse>('/price-alerts/overview', {
+        params: typeof windowMinutes === 'number' ? { window: windowMinutes } : undefined,
+      })
+      .then((r) => r.data);
+  },
+
+  async dismissPriceTriggered(symbol: string, direction?: string): Promise<{ success: boolean; dismissed: number }> {
+    return http
+      .delete<{ success: boolean; dismissed: number }>(`/price-alerts/triggered/${encodeURIComponent(symbol)}`, {
+        params: direction ? { direction } : undefined,
+      })
+      .then((r) => r.data);
+  },
+
+  async clearPriceTriggered(): Promise<{ success: boolean; dismissed: number }> {
+    return http.delete<{ success: boolean; dismissed: number }>('/price-alerts/triggered').then((r) => r.data);
   },
 
   async logs(params: LogsQueryParams): Promise<{ items: LogItem[]; total?: number }> {

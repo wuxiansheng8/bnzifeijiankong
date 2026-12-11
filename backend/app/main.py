@@ -13,12 +13,13 @@ from app.services.bootstrap_check import check_foreign_keys
 from app.services.broadcaster import broadcaster
 from app.services.market_ws import market_ws_service
 from app.services.evaluator import evaluator_service
+from app.services.price_evaluator import price_evaluator_service
 from app.services.accounts import AccountsSyncService
 from app.services.housekeeping import housekeeping_service
 from app.services.notifier_worker import NotifierWorkerService
 
 # Import API routers
-from app.api import auth, overview, positions, settings, accounts, alerts, logs, funding, health, ws
+from app.api import auth, overview, positions, settings, accounts, alerts, logs, funding, health, ws, price_alerts
 
 
 # Global task list for lifecycle management
@@ -74,6 +75,11 @@ async def lifespan(app: FastAPI):
     task5 = asyncio.create_task(housekeeping_service.run())
     background_tasks.append(task5)
     logger.info("Started: housekeeping")
+
+    # 6. Price anomaly evaluator (1s sliding window scan)
+    task6 = asyncio.create_task(price_evaluator_service.run())
+    background_tasks.append(task6)
+    logger.info("Started: price_evaluator")
     
     logger.info("All background services started successfully")
     
@@ -86,6 +92,7 @@ async def lifespan(app: FastAPI):
     await broadcaster.stop()
     await market_ws_service.stop()
     await evaluator_service.stop()
+    await price_evaluator_service.stop()
     await accounts_sync.stop()
     await notifier_worker.stop()
     await housekeeping_service.stop()
@@ -142,6 +149,7 @@ app.include_router(accounts.router, prefix="/api", tags=["accounts"])
 app.include_router(alerts.router, prefix="/api", tags=["alerts"])
 app.include_router(logs.router, prefix="/api", tags=["logs"])
 app.include_router(funding.router, prefix="/api", tags=["funding"])
+app.include_router(price_alerts.router, prefix="/api", tags=["price-alerts"])
 app.include_router(ws.router, tags=["websocket"])
 
 
