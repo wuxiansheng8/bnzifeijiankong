@@ -59,8 +59,11 @@ def parse_premium_index(data: list) -> List[Dict]:
 
 def parse_position_risk(data: list) -> List[Dict]:
     """
-    Parse /fapi/v3/positionRisk response.
+    Parse /fapi/v3/positionRisk (and legacy v2) response.
     Returns only positions with non-zero amount.
+
+    Note: Binance /fapi/v3/positionRisk removed `marginType` and `leverage` fields,
+    and provides `isolatedMargin`, `isolatedWallet`, `positionInitialMargin`, `initialMargin`.
     """
     positions = []
     
@@ -70,6 +73,32 @@ def parse_position_risk(data: list) -> List[Dict]:
         # Skip zero positions
         if position_amt == 0:
             continue
+
+        notional = float(item.get("notional", 0))
+        isolated_wallet = float(item.get("isolatedWallet", 0))
+        isolated_margin = float(item.get("isolatedMargin", 0))
+        pos_init_margin = float(item.get("positionInitialMargin", 0) or item.get("initialMargin", 0))
+
+        # 1. Margin type: prefer explicit marginType (v2); in v3 infer from isolatedWallet / isolatedMargin
+        raw_margin_type = item.get("marginType")
+        if raw_margin_type:
+            margin_type = str(raw_margin_type).lower()
+        elif isolated_wallet > 0 or isolated_margin > 0:
+            margin_type = "isolated"
+        else:
+            margin_type = "cross"
+
+        # 2. Leverage: prefer explicit leverage (v2); in v3 derive accurately from abs(notional) / positionInitialMargin
+        raw_leverage = item.get("leverage")
+        if raw_leverage is not None and float(raw_leverage) > 0:
+            leverage = float(raw_leverage)
+        elif pos_init_margin > 0 and abs(notional) > 0:
+            leverage = float(max(1, round(abs(notional) / pos_init_margin)))
+        else:
+            leverage = 1.0
+
+        # 3. Isolated margin display: Binance App shows isolatedMargin (= isolatedWallet + uPnL) for isolated mode
+        display_isolated = isolated_margin if isolated_margin > 0 else isolated_wallet
         
         positions.append({
             "symbol": item.get("symbol"),
@@ -79,10 +108,10 @@ def parse_position_risk(data: list) -> List[Dict]:
             "mark_price": float(item.get("markPrice", 0)),
             "liquidation_price": float(item.get("liquidationPrice", 0)) or None,
             "unrealized_pnl": float(item.get("unRealizedProfit", 0)),
-            "leverage": float(item.get("leverage", 1)),
-            "margin_type": item.get("marginType", "cross").lower(),
-            "isolated_wallet": float(item.get("isolatedWallet", 0)),
-            "notional": float(item.get("notional", 0))
+            "leverage": leverage,
+            "margin_type": margin_type,
+            "isolated_wallet": display_isolated,
+            "notional": notional
         })
     
     return positions

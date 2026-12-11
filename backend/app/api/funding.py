@@ -23,6 +23,6 @@ async def get_funding_history(
     with get_read_conn(config.DB_PATH) as conn:
         history = FundingRepository.get_history(conn, symbol, hours)
 
-    # 契约见开发文档 §8.2 / 前端：{items:[{ts, rate}]}
-    items = [{"ts": row["ts"], "rate": row["rate"]} for row in history]
+    # 契约见开发文档 §8.2 / 前端：{items:[{ts, rate, mark}]}
+    items = [{"ts": row["ts"], "rate": row["rate"], "mark": row.get("mark")} for row in history]
     return {"items": items}

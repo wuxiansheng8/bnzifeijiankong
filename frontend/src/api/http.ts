@@ -139,6 +139,7 @@ export interface PositionsResponse {
 export interface FundingHistoryPoint {
   ts: number;
   rate: number;
+  mark?: number | null;
 }
 
 const http = axios.create({

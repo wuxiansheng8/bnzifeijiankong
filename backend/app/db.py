@@ -364,6 +364,24 @@ def init_schema(conn: sqlite3.Connection, web_user: str, web_pass_hash: str):
         conn.commit()
         logger.info("Schema version 3 applied successfully")
 
+    # Schema version 4: 幂等新增 funding_history.mark 列（记录 7 天标记价格，支持价格曲线与异动回填）
+    if current_version < 4:
+        logger.info("Applying schema version 4 (funding_history.mark)...")
+        import time
+
+        fh_cols = {row[1] for row in conn.execute("PRAGMA table_info(funding_history)")}
+        if fh_cols:
+            if "mark" not in fh_cols:
+                conn.execute("ALTER TABLE funding_history ADD COLUMN mark REAL")
+                logger.info("Added funding_history.mark column")
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+            (4, int(time.time() * 1000), "Add funding_history.mark for 7-day mark price history"),
+        )
+        conn.commit()
+        logger.info("Schema version 4 applied successfully")
+
 
 async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
     """

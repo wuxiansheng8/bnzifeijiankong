@@ -74,10 +74,10 @@ def test_schema_v3_migration_adds_and_seeds_interval_thresholds(tmp_path):
         assert parsed["1"] == DEFAULT_INTERVAL_THRESHOLDS["1"]
 
         ver = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        assert ver == 3
+        assert ver >= 3
 
         # Idempotent re-run
         db.init_schema(conn, "admin", "x")
-        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 3
+        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == ver
     finally:
         conn.close()

@@ -133,6 +133,7 @@ class MarketWebSocketService:
                     snapshots.append({
                         "symbol": symbol,
                         "rate": rate_data["rate"],
+                        "mark": rate_data.get("mark"),
                         "interval_hours": rate_data.get("interval_hours", 8),
                         "ts": now
                     })
