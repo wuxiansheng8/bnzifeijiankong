@@ -34,59 +34,80 @@ class MarketWebSocketService:
         self.last_data_time = 0
         self.interval_map: Dict[str, int] = {}  # symbol -> interval_hours from funding_meta
     
+    async def refresh_funding_meta_once(self) -> bool:
+        """
+        Fetch exchangeInfo + fundingInfo once to build exact USDT PERPETUAL TRADING whitelist.
+        Returns True on success, False on error.
+        """
+        try:
+            logger.info("Refreshing funding meta...")
+            
+            # Fetch exchange info
+            exchange_info = await self.rest_client.get_exchange_info()
+            
+            # Filter USDT perpetual TRADING contracts (excludes TRADIFI_PERPETUAL, SETTLING, USDC, delivery)
+            usdt_symbols = set()
+            for symbol_info in exchange_info.get("symbols", []):
+                if (symbol_info.get("contractType") == "PERPETUAL" and
+                    symbol_info.get("quoteAsset") == "USDT" and
+                    symbol_info.get("status") == "TRADING"):
+                    usdt_symbols.add(symbol_info["symbol"])
+            
+            logger.info(f"Found {len(usdt_symbols)} USDT perpetual contracts")
+            
+            # Fetch funding info (adjusted contracts only)
+            funding_info = await self.rest_client.get_funding_info()
+            
+            # Build interval map (default 8h for unadjusted)
+            new_interval_map = {}
+            adjusted_count = 0
+            
+            for info in funding_info:
+                symbol = info.get("symbol")
+                if symbol in usdt_symbols:
+                    interval_hours = info.get("fundingIntervalHours", 8)
+                    new_interval_map[symbol] = interval_hours
+                    adjusted_count += 1
+            
+            # Fill in defaults for unadjusted symbols
+            for symbol in usdt_symbols:
+                if symbol not in new_interval_map:
+                    new_interval_map[symbol] = 8  # Default 8h
+            
+            self.interval_map = new_interval_map
+            
+            # Prune delisted / SETTLING / non-whitelist symbols from registry
+            removed = registry.prune_except(usdt_symbols)
+            if removed > 0:
+                logger.info(f"Pruned {removed} non-whitelist/delisted symbols from registry")
+            
+            logger.info(f"Funding meta refreshed: {adjusted_count} adjusted, {len(usdt_symbols) - adjusted_count} default 8h")
+            return True
+        
+        except Exception as e:
+            logger.error(f"Funding meta refresh error: {e}")
+            return False
+
     async def funding_meta_refresh(self):
         """
-        Funding meta refresh loop:
-        - Fetch exchangeInfo + fundingInfo every 1 hour
-        - Build interval_hours map for all USDT perpetual contracts
-        - Run on startup + every hour
+        Periodic funding meta refresh loop:
+        - If whitelist not loaded yet, retry every 10s
+        - Once loaded, refresh every 1 hour; if refresh fails, retry every 300s
         """
+        sleep_sec = 3600 if self.interval_map else 10
         while self.running:
-            try:
-                logger.info("Refreshing funding meta...")
-                
-                # Fetch exchange info
-                exchange_info = await self.rest_client.get_exchange_info()
-                
-                # Filter USDT perpetual TRADING contracts
-                usdt_symbols = set()
-                for symbol_info in exchange_info.get("symbols", []):
-                    if (symbol_info.get("contractType") == "PERPETUAL" and
-                        symbol_info.get("quoteAsset") == "USDT" and
-                        symbol_info.get("status") == "TRADING"):
-                        usdt_symbols.add(symbol_info["symbol"])
-                
-                logger.info(f"Found {len(usdt_symbols)} USDT perpetual contracts")
-                
-                # Fetch funding info (adjusted contracts only)
-                funding_info = await self.rest_client.get_funding_info()
-                
-                # Build interval map (default 8h for unadjusted)
-                new_interval_map = {}
-                adjusted_count = 0
-                
-                for info in funding_info:
-                    symbol = info.get("symbol")
-                    if symbol in usdt_symbols:
-                        interval_hours = info.get("fundingIntervalHours", 8)
-                        new_interval_map[symbol] = interval_hours
-                        adjusted_count += 1
-                
-                # Fill in defaults for unadjusted symbols
-                for symbol in usdt_symbols:
-                    if symbol not in new_interval_map:
-                        new_interval_map[symbol] = 8  # Default 8h
-                
-                self.interval_map = new_interval_map
-                
-                logger.info(f"Funding meta refreshed: {adjusted_count} adjusted, {len(usdt_symbols) - adjusted_count} default 8h")
-                
-                # Sleep 1 hour
-                await asyncio.sleep(3600)
-            
-            except Exception as e:
-                logger.error(f"Funding meta refresh error: {e}")
-                await asyncio.sleep(300)  # Retry after 5 min on error
+            await asyncio.sleep(sleep_sec)
+            if not self.running:
+                break
+            ok = await self.refresh_funding_meta_once()
+            if ok:
+                sleep_sec = 3600
+            else:
+                sleep_sec = 300 if self.interval_map else 10
+
+    def _is_allowed_symbol(self, symbol: str) -> bool:
+        """Strict whitelist gate: only allow symbols in loaded USDT PERPETUAL TRADING map."""
+        return bool(symbol) and symbol in self.interval_map
     
     async def rate_snapshot_loop(self):
         """
@@ -130,13 +151,13 @@ class MarketWebSocketService:
             # Parse mark price data
             parsed = parse_mark_price_stream(data)
             
-            self.last_data_time = int(time.time() * 1000)
-            
-            # Update registry
+            # Update registry (strict USDT PERPETUAL TRADING whitelist)
             updates = []
             for item in parsed:
                 symbol = item["symbol"]
-                interval_hours = self.interval_map.get(symbol, 8)  # Default 8h
+                if not self._is_allowed_symbol(symbol):
+                    continue
+                interval_hours = self.interval_map[symbol]
                 
                 registry.update(
                     symbol=symbol,
@@ -154,11 +175,12 @@ class MarketWebSocketService:
                     "interval_hours": interval_hours
                 })
             
-            # Broadcast to frontend
+            # Only advance last_data_time and broadcast when whitelist updates exist
             if updates:
+                self.last_data_time = int(time.time() * 1000)
                 await broadcaster.broadcast("rates", updates, status={"funding_ws": "connected", "stale": False})
             
-            logger.debug(f"Market data updated: {len(parsed)} symbols")
+            logger.debug(f"Market data updated: {len(updates)}/{len(parsed)} symbols (whitelist)")
         
         except Exception as e:
             logger.error(f"Market message processing error: {e}")
@@ -181,7 +203,9 @@ class MarketWebSocketService:
                     updates = []
                     for item in parsed:
                         symbol = item["symbol"]
-                        interval_hours = self.interval_map.get(symbol, 8)
+                        if not self._is_allowed_symbol(symbol):
+                            continue
+                        interval_hours = self.interval_map[symbol]
                         
                         registry.update(
                             symbol=symbol,
@@ -199,11 +223,10 @@ class MarketWebSocketService:
                             "interval_hours": interval_hours
                         })
                     
-                    self.last_data_time = now
-                    
-                    await broadcaster.broadcast("rates", updates, status={"funding_ws": "fallback", "stale": False})
-                    
-                    logger.info(f"REST fallback updated {len(parsed)} symbols")
+                    if updates:
+                        self.last_data_time = now
+                        await broadcaster.broadcast("rates", updates, status={"funding_ws": "fallback", "stale": False})
+                        logger.info(f"REST fallback updated {len(updates)}/{len(parsed)} symbols (whitelist)")
                 
                 except Exception as e:
                     logger.error(f"REST fallback error: {e}")
@@ -216,7 +239,10 @@ class MarketWebSocketService:
         # Align clock on startup
         await self.rest_client.align_clock()
         
-        # Start funding meta refresh immediately
+        # Load exact USDT PERPETUAL TRADING whitelist BEFORE starting WS stream
+        await self.refresh_funding_meta_once()
+        
+        # Start periodic funding meta refresh loop
         meta_task = asyncio.create_task(self.funding_meta_refresh())
         
         # Start rate snapshot loop

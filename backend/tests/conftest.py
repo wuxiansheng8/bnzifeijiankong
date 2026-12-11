@@ -52,6 +52,22 @@ def temp_master_key():
         pass
 
 
+@pytest.fixture(autouse=True)
+def clean_registry():
+    """Reset global MarketRegistry singleton between tests to prevent cross-test state leakage."""
+    from app.services.registry import registry
+
+    with registry._lock:
+        registry._rates.clear()
+        registry._stale = False
+        registry._last_update = 0
+    yield
+    with registry._lock:
+        registry._rates.clear()
+        registry._stale = False
+        registry._last_update = 0
+
+
 @pytest.fixture
 def test_settings():
     """Test settings dict"""

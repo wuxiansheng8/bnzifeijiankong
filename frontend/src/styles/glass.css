@@ -2,6 +2,7 @@
 [data-theme="dark"] {
   --bg-grad: linear-gradient(135deg, #0b1020 0%, #141e38 50%, #1a1033 100%);
   --glass-bg: rgba(255,255,255,.10);
+  --sticky-bg: rgba(15,23,42,.92);
   --glass-border: rgba(255,255,255,.22);
   --glass-shadow: 0 8px 32px rgba(0,0,0,.45);
   --text-1: #f4f7ff;
@@ -13,6 +14,7 @@
 [data-theme="light"] {
   --bg-grad: linear-gradient(135deg, #e8f0ff 0%, #f4f7ff 50%, #ede9fe 100%);
   --glass-bg: rgba(255,255,255,.55);
+  --sticky-bg: rgba(244,247,255,.94);
   --glass-border: rgba(255,255,255,.85);
   --glass-shadow: 0 8px 32px rgba(31,45,80,.16);
   --text-1: #16203a;

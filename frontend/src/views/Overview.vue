@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { NDrawer, NDrawerContent, NButton, NSpin } from 'naive-ui'
 // 按需引入 echarts：全量 `import * as echarts from 'echarts'` 会把整个 echarts
 // （含所有图表类型/坐标系/渲染器）打进构建，Node 构建时堆内存撑到 250MB 上限而 OOM。
@@ -20,8 +20,27 @@ echarts.use([LineChart, GridComponent, TooltipComponent, CanvasRenderer])
 const marketStore = useMarketStore()
 const themeStore = useThemeStore()
 
-const intervals: (1 | 4 | 8)[] = [1, 4, 8]
-const showAll = reactive<Record<number, boolean>>({ 1: false, 4: false, 8: false })
+type TabKey = 'all' | '1' | '4' | '8'
+const activeTab = ref<TabKey>('all')
+const DEFAULT_VISIBLE_ROWS = 50
+const showAll = reactive<Record<TabKey, boolean>>({ all: false, '1': false, '4': false, '8': false })
+
+const tabs = computed<{ key: TabKey; label: string; count: number }[]>(() => [
+  { key: 'all', label: '全部', count: marketStore.totalCount },
+  { key: '1', label: '1 小时', count: marketStore.intervalCount(1) },
+  { key: '4', label: '4 小时', count: marketStore.intervalCount(4) },
+  { key: '8', label: '8 小时', count: marketStore.intervalCount(8) },
+])
+
+const activeFullRows = computed<RateItem[]>(() => {
+  if (activeTab.value === 'all') return marketStore.allRates
+  return marketStore.byInterval(Number(activeTab.value) as 1 | 4 | 8)
+})
+
+const visibleRows = computed<RateItem[]>(() => {
+  const list = activeFullRows.value
+  return showAll[activeTab.value] ? list : list.slice(0, DEFAULT_VISIBLE_ROWS)
+})
 
 const drawerOpen = ref<boolean>(false)
 const activeSymbol = ref<string>('')
@@ -165,11 +184,6 @@ function onDrawerClosed(): void {
   chart = null
 }
 
-function visibleRows(iv: 1 | 4 | 8): RateItem[] {
-  const list = marketStore.byInterval(iv)
-  return showAll[iv] ? list : list.slice(0, 20)
-}
-
 watch(
   () => themeStore.theme,
   () => {
@@ -242,51 +256,66 @@ onUnmounted(() => {
       </div>
     </GlassCard>
 
-    <div class="interval-grid">
-      <GlassCard
-        v-for="iv in intervals"
-        :key="iv"
-        :title="`${iv} 小时`"
-        class="interval-card"
-      >
-        <template #extra>
-          <span class="interval-count">{{ marketStore.intervalCount(iv) }} 个合约</span>
-        </template>
-
-        <div class="rate-table">
-          <div class="rate-head">
-            <span>交易对</span>
-            <span class="align-right">费率</span>
-            <span class="align-right">标记价</span>
-            <span class="align-right">下次结算</span>
-          </div>
-
-          <div v-if="visibleRows(iv).length === 0" class="table-empty">暂无数据</div>
-
-          <div
-            v-for="item in visibleRows(iv)"
-            :key="item.symbol"
-            class="rate-row"
-            @click="openDrawer(item.symbol)"
+    <GlassCard title="全市场资金费率" class="rates-card">
+      <template #extra>
+        <div class="interval-tabs" role="tablist" aria-label="按结算周期筛选">
+          <button
+            v-for="tab in tabs"
+            :key="tab.key"
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === tab.key"
+            class="interval-tab"
+            :class="{ active: activeTab === tab.key }"
+            @click="activeTab = tab.key"
           >
-            <span class="mono-bold">{{ item.symbol }}</span>
-            <span class="num-cell align-right" :class="rateClass(item.rate)">
-              {{ formatRate(item.rate) }}
-            </span>
-            <span class="num-cell align-right">{{ formatMark(item.mark) }}</span>
-            <span class="num-cell align-right">
-              <Countdown :to="item.next_funding_time" />
-            </span>
-          </div>
+            <span>{{ tab.label }}</span>
+            <span class="tab-count">{{ tab.count }}</span>
+          </button>
+        </div>
+      </template>
+
+      <div class="rate-table">
+        <div class="rate-head">
+          <span>交易对</span>
+          <span class="align-right">当前费率</span>
+          <span class="align-right col-interval">周期</span>
+          <span class="align-right">标记价</span>
+          <span class="align-right">下次结算</span>
+          <span class="align-right col-dir">方向</span>
         </div>
 
-        <div v-if="marketStore.intervalCount(iv) > 20" class="expand-bar">
-          <n-button text size="small" @click="showAll[iv] = !showAll[iv]">
-            {{ showAll[iv] ? '收起' : `展开全部 (${marketStore.intervalCount(iv)})` }}
-          </n-button>
+        <div v-if="visibleRows.length === 0" class="table-empty">暂无数据</div>
+
+        <div
+          v-for="item in visibleRows"
+          :key="item.symbol"
+          class="rate-row"
+          @click="openDrawer(item.symbol)"
+        >
+          <span class="mono-bold">{{ item.symbol }}</span>
+          <span class="num-cell align-right" :class="rateClass(item.rate)">
+            {{ formatRate(item.rate) }}
+          </span>
+          <span class="num-cell align-right col-interval interval-muted">
+            {{ item.interval_hours }}h
+          </span>
+          <span class="num-cell align-right">{{ formatMark(item.mark) }}</span>
+          <span class="num-cell align-right">
+            <Countdown :to="item.next_funding_time" />
+          </span>
+          <span class="align-right col-dir dir-cell" :class="item.rate < 0 ? 'dir-long' : 'dir-short'">
+            {{ item.rate < 0 ? '做多收' : '做空收' }}
+          </span>
         </div>
-      </GlassCard>
-    </div>
+      </div>
+
+      <div v-if="activeFullRows.length > DEFAULT_VISIBLE_ROWS" class="expand-bar">
+        <n-button text size="small" @click="showAll[activeTab] = !showAll[activeTab]">
+          {{ showAll[activeTab] ? '收起' : `展开全部 (${activeFullRows.length})` }}
+        </n-button>
+      </div>
+    </GlassCard>
 
     <n-drawer v-model:show="drawerOpen" placement="right" :width="720" @after-leave="onDrawerClosed">
       <n-drawer-content :title="`${activeSymbol} 7 天费率`" closable>
@@ -415,49 +444,79 @@ onUnmounted(() => {
   display: inline-block;
 }
 
-.interval-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
+.interval-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
-@media (max-width: 1200px) {
-  .interval-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.interval-count {
-  font-size: 12px;
+.interval-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--glass-border);
+  background: transparent;
   color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.interval-tab:hover {
+  color: var(--text-1);
+  background: rgba(91, 140, 255, 0.12);
+}
+
+.interval-tab.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.tab-count {
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
+  opacity: 0.85;
 }
 
 .rate-table {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  max-height: clamp(320px, 52vh, 620px);
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .rate-head,
 .rate-row {
   display: grid;
-  grid-template-columns: 1.3fr 0.9fr 1fr 0.9fr;
+  grid-template-columns: 1.5fr 1fr 0.6fr 1fr 1fr 0.7fr;
   align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
+  gap: 10px;
+  padding: 8px 10px;
 }
 
 .rate-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   font-size: 12px;
   color: var(--text-2);
   border-bottom: 1px solid var(--glass-border);
-  padding-bottom: 8px;
+  padding-bottom: 9px;
   margin-bottom: 4px;
+  background: var(--sticky-bg);
+  backdrop-filter: blur(8px);
 }
 
 .rate-row {
-  font-size: 13px;
+  font-size: 13.5px;
   border-radius: 8px;
   cursor: pointer;
   transition: background-color 0.16s ease;
@@ -465,6 +524,25 @@ onUnmounted(() => {
 
 .rate-row:hover {
   background: rgba(148, 163, 184, 0.12);
+}
+
+.interval-muted {
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+
+@media (max-width: 768px) {
+  .rate-head,
+  .rate-row {
+    grid-template-columns: 1.3fr 0.9fr 1fr 0.9fr;
+    gap: 6px;
+    padding: 7px 6px;
+  }
+
+  .col-interval,
+  .col-dir {
+    display: none;
+  }
 }
 
 .align-right {

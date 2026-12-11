@@ -61,6 +61,14 @@ class MarketRegistry:
                 if data.get("interval_hours") == interval_hours
             }
     
+    def prune_except(self, valid_symbols: set[str]) -> int:
+        """Remove symbols not in valid_symbols (e.g. delisted / SETTLING / non-USDT). Returns removed count."""
+        with self._lock:
+            stale_keys = [sym for sym in self._rates.keys() if sym not in valid_symbols]
+            for sym in stale_keys:
+                del self._rates[sym]
+            return len(stale_keys)
+
     def mark_stale(self):
         """Mark data as stale (no update for 60s)"""
         with self._lock:

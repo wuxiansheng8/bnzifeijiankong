@@ -23,6 +23,15 @@ export const useMarketStore = defineStore('market', () => {
     lastTs.value = Date.now()
   }
 
+  function replaceRates(items: RateItem[]): void {
+    const next: Record<string, RateItem> = {}
+    for (const item of items) {
+      next[item.symbol] = item
+    }
+    rates.value = next
+    lastTs.value = Date.now()
+  }
+
   function setStatus(s: MarketStatus): void {
     status.value = s
   }
@@ -46,7 +55,8 @@ export const useMarketStore = defineStore('market', () => {
           all.push(...list)
         }
       }
-      applyRates(all)
+      // 全量替换而非增量合并，确保已下架或非白名单合约同步从前端清除
+      replaceRates(all)
     }
 
     try {
@@ -69,6 +79,12 @@ export const useMarketStore = defineStore('market', () => {
     posThreshold.value = pos
   }
 
+  const allRates = computed<RateItem[]>(() => {
+    return Object.values(rates.value).sort((a, b) => a.rate - b.rate)
+  })
+
+  const totalCount = computed<number>(() => allRates.value.length)
+
   const byInterval = (iv: 1 | 4 | 8): RateItem[] => {
     return Object.values(rates.value)
       .filter((item) => item.interval_hours === iv)
@@ -87,9 +103,12 @@ export const useMarketStore = defineStore('market', () => {
     negThreshold,
     posThreshold,
     applyRates,
+    replaceRates,
     setStatus,
     fetchOverview,
     setThresholds,
+    allRates,
+    totalCount,
     byInterval,
     triggeredCount,
     intervalCount,
