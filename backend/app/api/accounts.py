@@ -160,22 +160,16 @@ async def _run_account_permission_test(api_key: str, api_secret: str) -> Dict[st
 
             result["permissions"] = restrictions
 
-            # Hard blocks (§11.2)
+            # Hard blocks (只读监控仅需 enableReading，严禁开启提现)
             if not enable_reading:
                 result["errors"].append("缺少查询权限 (enableReading)")
-
-            if not enable_futures:
-                result["errors"].append("缺少合约权限 (enableFutures)")
 
             if enable_withdrawals:
                 result["errors"].append("严重风险：提现权限已开启，禁止保存")
 
-            # Warnings
-            if enable_futures and not enable_withdrawals:
-                result["warnings"].append("合约权限已开启（读取持仓必需），请确认已关闭提现并绑定 IP 白名单")
-
-            if not ip_restrict:
-                result["warnings"].append("强烈建议绑定服务器 IP 白名单")
+            # Warnings (纯只读监控建议关闭所有交易权限；不因 IP 白名单触发警告)
+            if enable_futures:
+                result["warnings"].append("建议关闭合约交易权限（只读监控仅需开启「允许读取」即可同步持仓与成交）")
 
             if restrictions.get("enableSpotAndMarginTrading"):
                 result["warnings"].append("建议关闭现货/杠杆交易权限")
@@ -191,12 +185,12 @@ async def _run_account_permission_test(api_key: str, api_secret: str) -> Dict[st
 
                     result["success"] = True
                     result["warnings"].append(
-                        "子账户 Key 无法自动校验提现开关，但合约读取正常；请手动确认已在币安关闭提现权限。"
+                        "子账户 Key 无法自动校验提现开关，但合约读取正常；请手动确认已在币安关闭提现与交易权限。"
                     )
                     result["permissions"] = {
                         "method": "fallback",
                         "enableReading": True,
-                        "enableFutures": True,
+                        "enableFutures": False,
                         "enableWithdrawals": False,
                         "enableSpotAndMarginTrading": False,
                         "ipRestrict": True,

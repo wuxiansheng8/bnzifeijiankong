@@ -468,14 +468,10 @@ function getPermissionBadge(raw: PermissionsResult | string | null | undefined):
   }
   const tooltip = parts.join(' | ') || '已检测';
 
-  if (
-    parsed.enableWithdrawals === true ||
-    parsed.enableReading === false ||
-    parsed.enableFutures === false
-  ) {
+  if (parsed.enableWithdrawals === true || parsed.enableReading === false) {
     return { type: 'error', label: '已检测 · 异常', tooltip };
   }
-  if (parsed.enableSpotAndMarginTrading === true || parsed.ipRestrict === false) {
+  if (parsed.enableFutures === true || parsed.enableSpotAndMarginTrading === true) {
     return { type: 'warning', label: '已检测 · 警告', tooltip };
   }
   return { type: 'success', label: '已检测 · 安全', tooltip };
@@ -498,35 +494,28 @@ const permissionAlerts = computed<PermissionAlertItem[]>(() => {
   if (res.enableReading === false) {
     alerts.push({ type: 'error', text: '缺少查询权限，无法工作' });
   }
-  if (res.enableFutures === false) {
-    alerts.push({ type: 'error', text: '缺少合约权限，读不到持仓（-2015）' });
-  }
   if (res.enableWithdrawals === true) {
     alerts.push({ type: 'error', text: '检测到提现权限开启，禁止保存！' });
   }
   if (res.enableFutures === true) {
     alerts.push({
       type: 'warning',
-      text: '合约权限已开启（查询持仓必需），请确认仅只读用途、已关闭提现、已绑定 IP 白名单',
+      text: '建议关闭合约交易权限（只读监控仅需开启「查询」即可读取持仓与成交）',
     });
   }
   if (res.enableSpotAndMarginTrading === true) {
     alerts.push({ type: 'warning', text: '建议关闭现货/杠杆交易权限' });
   }
-  if (res.ipRestrict === false) {
-    alerts.push({ type: 'warning', text: '建议绑定 IP 白名单' });
-  }
 
   if (res.valid) {
     const isAllSafe =
       res.enableReading === true &&
-      res.enableFutures === true &&
+      res.enableFutures === false &&
       res.enableWithdrawals === false &&
-      res.enableSpotAndMarginTrading === false &&
-      res.ipRestrict === true;
+      res.enableSpotAndMarginTrading === false;
     alerts.push({
       type: 'success',
-      text: isAllSafe ? '检测通过' : '基础权限可用（请留意上方安全提醒）',
+      text: isAllSafe ? '检测通过（纯只读安全配置）' : '基础权限可用（请留意上方安全提醒）',
     });
   }
 
@@ -729,8 +718,14 @@ async function handleTestAccount(): Promise<void> {
   if (editingAccount.value && !key && !secret) {
     testingAccount.value = true;
     try {
-      testResult.value = await api.testSavedAccount(editingAccount.value.id);
+      const res = await api.testSavedAccount(editingAccount.value.id);
+      testResult.value = res;
       await fetchAccounts();
+      if (res.valid) {
+        message.success('权限检测通过');
+      } else {
+        message.warning('权限检测未通过，请查看下方提示');
+      }
     } catch (err: unknown) {
       message.error(getErrorMessage(err, '检测账户权限失败'));
     } finally {
@@ -745,7 +740,13 @@ async function handleTestAccount(): Promise<void> {
   }
   testingAccount.value = true;
   try {
-    testResult.value = await api.testAccount(key, secret);
+    const res = await api.testAccount(key, secret);
+    testResult.value = res;
+    if (res.valid) {
+      message.success('权限检测通过');
+    } else {
+      message.warning('权限检测未通过，请查看下方提示');
+    }
   } catch (err: unknown) {
     message.error(getErrorMessage(err, '检测账户权限失败'));
   } finally {
