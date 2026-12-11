@@ -91,7 +91,7 @@
                 :max="1440"
                 :step="5"
                 :disabled="!settingsForm.price_alert_config.enabled"
-                class="threshold-input"
+                class="price-num-input"
               >
                 <template #suffix>分钟</template>
               </n-input-number>
@@ -103,12 +103,11 @@
             <div class="field-with-hint">
               <n-input-number
                 v-model:value="settingsForm.price_alert_config.up_threshold"
-                :min="0.1"
                 :step="1"
                 :precision="2"
                 clearable
                 :disabled="!settingsForm.price_alert_config.enabled"
-                class="threshold-input"
+                class="price-num-input"
                 placeholder="留空关闭"
               >
                 <template #suffix>%</template>
@@ -121,17 +120,16 @@
             <div class="field-with-hint">
               <n-input-number
                 v-model:value="settingsForm.price_alert_config.down_threshold"
-                :max="-0.1"
                 :step="1"
                 :precision="2"
                 clearable
                 :disabled="!settingsForm.price_alert_config.enabled"
-                class="threshold-input"
+                class="price-num-input"
                 placeholder="留空关闭"
               >
                 <template #suffix>%</template>
               </n-input-number>
-              <span class="muted-hint">负数，例如 -30 表示跌 30%；留空关闭暴跌告警</span>
+              <span class="muted-hint">输入 -30 或 30 均可（保存时自动按跌 30% 处理）；留空关闭</span>
             </div>
           </n-form-item>
 
@@ -143,7 +141,7 @@
                 :max="1440"
                 :step="1"
                 :disabled="!settingsForm.price_alert_config.enabled"
-                class="threshold-input"
+                class="price-num-input"
               >
                 <template #suffix>分钟</template>
               </n-input-number>
@@ -1103,6 +1101,10 @@ onMounted(() => {
 
 .threshold-input {
   width: 100%;
+}
+
+.price-num-input {
+  width: 220px;
 }
 
 @media (max-width: 720px) {
