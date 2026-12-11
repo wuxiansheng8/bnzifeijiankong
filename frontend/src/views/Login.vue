@@ -56,7 +56,7 @@ async function handleLogin(): Promise<void> {
     <div class="login-wrap">
       <GlassCard padding="28px 26px" class="login-card">
         <div class="login-header">
-          <h1 class="login-title">币安合约资费监控</h1>
+          <h1 class="login-title">币安合约监控</h1>
           <p class="login-subtitle">USDT 永续 · 资金费率实时监控</p>
         </div>
 

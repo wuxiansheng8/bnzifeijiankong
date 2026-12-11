@@ -9,7 +9,7 @@ import { useAuthStore } from '@/stores/auth'
 import { usePositionsStore } from '@/stores/positions'
 import { useLogsStore } from '@/stores/logs'
 import { WsClient } from '@/api/ws'
-import type { LogItem } from '@/api/http'
+import { api, type LogItem } from '@/api/http'
 
 interface NavItem {
   label: string
@@ -17,13 +17,17 @@ interface NavItem {
 }
 
 const navItems: NavItem[] = [
-  { label: '总览', to: '/overview' },
+  { label: '资费监控', to: '/overview' },
   { label: '仓位与订单', to: '/positions' },
   { label: '全局设置', to: '/settings' },
   { label: '日志', to: '/logs' },
 ]
 
 const buildSha = __BUILD_SHA__
+const appVersion = ref<string>('')
+const versionDisplay = computed<string>(() =>
+  appVersion.value ? `v${appVersion.value.replace(/^v/i, '')}` : buildSha,
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -39,7 +43,7 @@ let wsClient: WsClient | null = null
 
 const pageTitle = computed<string>(() => {
   const metaTitle = route.meta?.title
-  return typeof metaTitle === 'string' && metaTitle.length > 0 ? metaTitle : '资费监控'
+  return typeof metaTitle === 'string' && metaTitle.length > 0 ? metaTitle : '合约监控'
 })
 
 const lastUpdateText = computed<string>(() => {
@@ -85,6 +89,16 @@ async function handleLogout(): Promise<void> {
 
 onMounted(() => {
   window.addEventListener('resize', handleResize)
+  void api
+    .version()
+    .then((res) => {
+      if (typeof res.version === 'string' && res.version.trim()) {
+        appVersion.value = res.version.trim()
+      }
+    })
+    .catch(() => {
+      // ignore version fetch error, fallback to buildSha
+    })
   void marketStore.fetchOverview()
   void positionsStore.fetchPositions()
   wsClient = new WsClient({
@@ -112,10 +126,15 @@ onUnmounted(() => {
     <aside v-if="!isMobile" class="glass sidebar">
       <div class="sidebar-brand">
         <div class="sidebar-brand__row">
-          <span class="sidebar-brand__icon" aria-hidden="true">📊</span>
-          <span class="sidebar-brand__title">资费监控</span>
+          <svg class="sidebar-brand__icon" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+            <path
+              fill="#F3BA2F"
+              d="M16 3l8.5 8.5-2.8 2.8L16 8.6l-5.7 5.7-2.8-2.8L16 3zm0 26l-8.5-8.5 2.8-2.8L16 23.4l5.7-5.7 2.8 2.8L16 29zm0-16.8L19.8 16 16 19.8 12.2 16 16 12.2zM5.6 13.2L8.4 16l-2.8 2.8L2.8 16l2.8-2.8zm20.8 0L29.2 16l-2.8 2.8-2.8-2.8 2.8-2.8z"
+            />
+          </svg>
+          <span class="sidebar-brand__title">合约监控</span>
         </div>
-        <div class="sidebar-brand__version tabular-nums">{{ buildSha }}</div>
+        <div class="sidebar-brand__version tabular-nums" :title="`Build: ${buildSha}`">{{ versionDisplay }}</div>
       </div>
 
       <nav class="sidebar-nav" aria-label="主导航">
@@ -143,10 +162,15 @@ onUnmounted(() => {
       <div class="drawer-sidebar">
         <div class="sidebar-brand">
           <div class="sidebar-brand__row">
-            <span class="sidebar-brand__icon" aria-hidden="true">📊</span>
-            <span class="sidebar-brand__title">资费监控</span>
+            <svg class="sidebar-brand__icon" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+              <path
+                fill="#F3BA2F"
+                d="M16 3l8.5 8.5-2.8 2.8L16 8.6l-5.7 5.7-2.8-2.8L16 3zm0 26l-8.5-8.5 2.8-2.8L16 23.4l5.7-5.7 2.8 2.8L16 29zm0-16.8L19.8 16 16 19.8 12.2 16 16 12.2zM5.6 13.2L8.4 16l-2.8 2.8L2.8 16l2.8-2.8zm20.8 0L29.2 16l-2.8 2.8-2.8-2.8 2.8-2.8z"
+              />
+            </svg>
+            <span class="sidebar-brand__title">合约监控</span>
           </div>
-          <div class="sidebar-brand__version tabular-nums">{{ buildSha }}</div>
+          <div class="sidebar-brand__version tabular-nums" :title="`Build: ${buildSha}`">{{ versionDisplay }}</div>
         </div>
 
         <nav class="sidebar-nav" aria-label="主导航">
@@ -248,8 +272,10 @@ onUnmounted(() => {
 }
 
 .sidebar-brand__icon {
-  font-size: 18px;
-  line-height: 1;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  display: block;
 }
 
 .sidebar-brand__title {

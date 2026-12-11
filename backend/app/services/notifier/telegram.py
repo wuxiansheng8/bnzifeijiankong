@@ -99,7 +99,7 @@ class TelegramNotifier:
     
     async def test(self) -> SendResult:
         """Send test message"""
-        text = "✅ Telegram 通知测试成功\n币安合约资金费率监控系统"
+        text = "✅ Telegram 通知测试成功\n币安合约监控"
         return await self._send_message(text)
     
     async def close(self):

@@ -32,7 +32,7 @@ async def lifespan(app: FastAPI):
     Manages 7 background tasks per §3.2.
     """
     # Startup
-    logger.info("Starting Binance Funding Rate Monitor...")
+    logger.info("Starting Binance Futures Monitor...")
     
     config = load_settings()
     
@@ -108,7 +108,7 @@ app_settings = load_settings()
 setup_logging()
 
 app = FastAPI(
-    title="Binance Funding Rate Monitor",
+    title="Binance Futures Monitor",
     version=app_settings.VERSION,
     lifespan=lifespan
 )

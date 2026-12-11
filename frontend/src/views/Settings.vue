@@ -21,7 +21,7 @@
       </GlassCard>
 
       <!-- ② 告警阈值（按周期独立配置） -->
-      <GlassCard title="告警阈值（按周期配置）">
+      <GlassCard title="资费告警阈值（按周期配置）">
         <div class="threshold-matrix">
           <div class="threshold-matrix-head">
             <span>周期</span>

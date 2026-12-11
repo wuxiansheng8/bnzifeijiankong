@@ -119,7 +119,7 @@ class FlashDutyNotifier:
         alert_key = f"bnzf:test:{int(time.time())}"
         
         title = "FlashDuty 测试"
-        description = "币安合约资金费率监控系统 - 测试通知"
+        description = "币安合约监控 - 测试通知"
         
         return await self._send_event("Info", alert_key, title, description)
     

@@ -17,7 +17,7 @@ const router = createRouter({
         {
           path: 'overview',
           component: () => import('@/views/Overview.vue'),
-          meta: { title: '总览' },
+          meta: { title: '资费监控' },
         },
         {
           path: 'positions',
@@ -40,7 +40,7 @@ const router = createRouter({
 })
 
 router.beforeEach((to) => {
-  document.title = (to.meta.title ? `${String(to.meta.title)} · ` : '') + '币安合约资费监控'
+  document.title = (to.meta.title ? `${String(to.meta.title)} · ` : '') + '币安合约监控'
   if (to.meta.public) {
     return true
   }
