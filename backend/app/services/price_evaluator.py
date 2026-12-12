@@ -31,12 +31,22 @@ class PriceEvaluatorService:
     def __init__(self):
         self.running = False
 
-    def hydrate_window_from_db(self) -> int:
-        """Load last 24h mark price snapshots from funding_history for instant warm start."""
+    def hydrate_window_from_db(self, window_minutes: int | None = None) -> int:
+        """Load recent mark price snapshots from funding_history matching active retention."""
         try:
-            cutoff = int(time.time() * 1000) - (24 * 3600 * 1000)
             with get_read_conn(config.DB_PATH) as conn:
-                rows = conn.execute(
+                if window_minutes is None:
+                    settings = SettingsRepository.get(conn)
+                    p_cfg = normalize_price_alert_config(
+                        settings.get("price_alert_config") if settings else None
+                    )
+                    window_minutes = int(p_cfg["window_minutes"])
+                price_window_store.set_retention_minutes(window_minutes)
+                cutoff = int(time.time() * 1000) - price_window_store.retention_ms
+                # Use tuple cursor (row_factory=None) and stream directly into C arrays to avoid
+                # materializing hundreds of thousands of temporary Python dicts on low-RAM VPS.
+                conn.row_factory = None
+                cursor = conn.execute(
                     """
                     SELECT symbol, mark, ts
                     FROM funding_history
@@ -44,9 +54,12 @@ class PriceEvaluatorService:
                     ORDER BY ts ASC
                     """,
                     (cutoff,),
-                ).fetchall()
-            loaded = price_window_store.hydrate_from_rows([dict(r) for r in rows])
-            logger.info(f"Price window hydrated with {loaded} mark samples from funding_history")
+                )
+                loaded = price_window_store.hydrate_from_rows(cursor)
+            logger.info(
+                f"Price window hydrated with {loaded} mark samples "
+                f"(retention={price_window_store.retention_ms // 60_000}m)"
+            )
             return loaded
         except Exception as e:
             logger.warning(f"Price window hydration skipped: {e}")
@@ -61,9 +74,14 @@ class PriceEvaluatorService:
             p_cfg = normalize_price_alert_config(settings.get("price_alert_config"))
             if not p_cfg["enabled"]:
                 return 0
+            window_minutes = int(p_cfg["window_minutes"])
+            retention_expanded = price_window_store.set_retention_minutes(window_minutes)
             state_rows = PriceAlertsRepository.get_all_states(conn)
 
-        window_minutes = int(p_cfg["window_minutes"])
+        if retention_expanded:
+            # Run DB backfill off the event loop so large windows do not stall WS heartbeats
+            await asyncio.to_thread(self.hydrate_window_from_db, window_minutes)
+
         up_threshold = p_cfg["up_threshold"]
         down_threshold = p_cfg["down_threshold"]
         cooldown_ms = int(p_cfg["cooldown_minutes"]) * 60 * 1000
@@ -187,7 +205,7 @@ class PriceEvaluatorService:
 
     async def run(self):
         self.running = True
-        self.hydrate_window_from_db()
+        await asyncio.to_thread(self.hydrate_window_from_db)
         logger.info("Price anomaly evaluator service started")
         while self.running:
             try:

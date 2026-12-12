@@ -31,6 +31,45 @@ def test_price_window_change_calculation():
     assert round(chg["change_pct"], 2) == 32.0
 
 
+def test_price_window_bisect_retention_and_prepend_hydration():
+    store = PriceWindowStore(retention_minutes=60)
+    # Retention is clamped to max(70, window + 10) = 70m
+    assert store.retention_ms == 70 * 60_000
+
+    now = int(time.time() * 1000)
+    t_start = now - 90 * 60_000
+    # Feed 90 minutes of 10s samples (540 points) -> oldest > 75m ago should be batch-trimmed
+    for i in range(0, 90 * 6 + 1):
+        ts = t_start + i * 10_000
+        store.record("ETHUSDT", 1000.0 + i, ts_ms=ts)
+
+    # Confirm oldest retained point is trimmed close to retention cutoff (not full 90m)
+    assert len(store._ts["ETHUSDT"]) < 460
+
+    # Verify O(log N) bisect lookup for 30m ago
+    chg_30 = store.get_change("ETHUSDT", 2000.0, window_minutes=30, now_ms=now)
+    assert chg_30 is not None
+    assert abs((now - 30 * 60_000) - chg_30["base_ts"]) <= 10_000
+
+    # Enlarge retention to 120m -> returns True, then prepend older rows from DB hydration
+    assert store.set_retention_minutes(120) is True
+    assert store.retention_ms == 130 * 60_000
+    older_ts = now - 110 * 60_000
+    loaded = store.hydrate_from_rows(
+        iter([
+            ("ETHUSDT", 500.0, older_ts),
+            {"symbol": "ETHUSDT", "mark": 9999.0, "ts": now},  # newer than earliest live sample -> ignored
+        ])
+    )
+    assert loaded == 1
+    assert store._ts["ETHUSDT"][0] == older_ts
+    assert store._prices["ETHUSDT"][0] == 500.0
+
+    # Shrink retention back to 60m -> immediately trims older_ts
+    assert store.set_retention_minutes(60) is False
+    assert store._ts["ETHUSDT"][0] > older_ts
+
+
 @pytest.mark.asyncio
 async def test_price_evaluator_triggers_cooldown_and_dismiss(temp_db):
     original_conn = db_module.write_connection

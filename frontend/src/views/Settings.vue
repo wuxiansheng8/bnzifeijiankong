@@ -1123,13 +1123,15 @@ onMounted(() => {
 .field-with-hint {
   display: flex;
   align-items: center;
-  gap: 12px;
+  row-gap: 6px;
+  column-gap: 12px;
   flex-wrap: wrap;
 }
 
 .muted-hint {
   font-size: 12px;
   color: var(--text-2);
+  line-height: 1.5;
 }
 
 .muted-note {
