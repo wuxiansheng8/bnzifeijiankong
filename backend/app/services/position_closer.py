@@ -17,6 +17,7 @@ Follows official Binance Futures POST /fapi/v1/order rules:
 
 import asyncio
 from decimal import Decimal, ROUND_DOWN
+import json
 import secrets
 import time
 from typing import Dict, List, Optional, Tuple
@@ -39,6 +40,22 @@ config = load_settings()
 # Per-(account_id, symbol, position_side) lock to prevent duplicate submits from rapid clicks
 # (ADR-001: app runs as single-worker FastAPI process)
 _close_locks: Dict[Tuple[str, str, str], asyncio.Lock] = {}
+
+
+def account_can_trade(raw_permissions: object) -> bool:
+    """Single source of truth: True iff enableFutures is on and enableWithdrawals is off."""
+    if not raw_permissions:
+        return False
+    if isinstance(raw_permissions, str):
+        try:
+            raw_permissions = json.loads(raw_permissions)
+        except Exception:
+            return False
+    if isinstance(raw_permissions, dict):
+        if raw_permissions.get("enableWithdrawals", False):
+            return False
+        return bool(raw_permissions.get("enableFutures", False))
+    return False
 
 
 def _get_close_lock(account_id: str, symbol: str, position_side: str) -> asyncio.Lock:
@@ -253,6 +270,7 @@ async def _refresh_account_after_close(client: BinanceRESTClient, account: dict,
             accounts_payload.append({
                 "id": aid,
                 "label": acc["label"],
+                "can_trade": account_can_trade(acc.get("permissions")),
                 "total_margin_balance": bal.get("total_margin_balance", 0),
                 "available_balance": bal.get("available_balance", 0),
                 "total_unrealized_profit": bal.get("total_unrealized_profit", 0),

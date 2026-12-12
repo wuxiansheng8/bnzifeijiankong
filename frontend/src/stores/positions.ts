@@ -11,7 +11,17 @@ export const usePositionsStore = defineStore('positions', () => {
 
   function apply(msg: { updated_at: number; accounts: unknown[] }): void {
     updatedAt.value = msg.updated_at
-    accounts.value = (msg.accounts ?? []) as AccountView[]
+    const prevCanTrade = new Map<string, boolean>()
+    for (const acc of accounts.value) {
+      if (typeof acc.can_trade === 'boolean') {
+        prevCanTrade.set(acc.id, acc.can_trade)
+      }
+    }
+    const incoming = (msg.accounts ?? []) as AccountView[]
+    accounts.value = incoming.map((acc) => ({
+      ...acc,
+      can_trade: typeof acc.can_trade === 'boolean' ? acc.can_trade : prevCanTrade.get(acc.id),
+    }))
   }
 
   async function fetchPositions(): Promise<void> {

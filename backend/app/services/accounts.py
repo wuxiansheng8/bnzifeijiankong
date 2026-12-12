@@ -13,6 +13,7 @@ from app.repository.trades_repo import TradesRepository
 from app.services.binance.rest import BinanceRESTClient
 from app.services.binance.parser import parse_position_risk, parse_account, parse_user_trades
 from app.services.broadcaster import broadcaster
+from app.services.position_closer import account_can_trade
 from app.security import AESCipher
 
 
@@ -195,6 +196,7 @@ class AccountsSyncService:
                         accounts_data.append({
                             "id": acc_id,
                             "label": acc["label"],
+                            "can_trade": account_can_trade(acc.get("permissions")),
                             "total_margin_balance": balance.get("total_margin_balance", 0),
                             "available_balance": balance.get("available_balance", 0),
                             "total_unrealized_profit": balance.get("total_unrealized_profit", 0),

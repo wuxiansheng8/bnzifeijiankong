@@ -14,7 +14,7 @@ from app.repository.account_balance_repo import AccountBalanceRepository
 from app.repository.trades_repo import TradesRepository
 from app.repository.accounts_repo import AccountsRepository
 from app.services.binance.rest import BinanceAPIError
-from app.services.position_closer import close_position_market
+from app.services.position_closer import account_can_trade, close_position_market
 
 
 router = APIRouter()
@@ -28,19 +28,7 @@ class ClosePositionRequest(BaseModel):
     cancel_open_orders: bool = True
 
 
-def _account_can_trade(raw_permissions: object) -> bool:
-    if not raw_permissions:
-        return False
-    if isinstance(raw_permissions, str):
-        try:
-            raw_permissions = json.loads(raw_permissions)
-        except Exception:
-            return False
-    if isinstance(raw_permissions, dict):
-        if raw_permissions.get("enableWithdrawals", False):
-            return False
-        return bool(raw_permissions.get("enableFutures", False))
-    return False
+_account_can_trade = account_can_trade
 
 
 @router.get("/positions")
