@@ -17,6 +17,20 @@ class BinanceAPIError(Exception):
         detail = f"Binance API error ({code}): {msg}" if code is not None else f"HTTP {status_code}: {msg}"
         super().__init__(detail)
 
+    @property
+    def is_unknown_outcome(self) -> bool:
+        """
+        Per official Binance Futures docs, these responses mean execution status is UNKNOWN
+        (order may have succeeded) and MUST NOT be treated as a definite rejection:
+        - HTTP 503 with 'Unknown error' (distinct from 'Service Unavailable')
+        - Error code -1006 (UNEXPECTED_RESP) or -1007 (TIMEOUT)
+        """
+        if self.code in (-1006, -1007):
+            return True
+        if self.status_code == 503 and "unknown error" in (self.msg or "").lower():
+            return True
+        return False
+
 
 class BinanceRESTClient:
     """
@@ -161,6 +175,41 @@ class BinanceRESTClient:
     async def cancel_all_algo_open_orders(self, symbol: str) -> dict:
         """Cancel all conditional/algo open orders (STOP_MARKET, TAKE_PROFIT_MARKET, etc.) via DELETE /fapi/v1/algoOpenOrders."""
         return await self.delete("/fapi/v1/algoOpenOrders", {"symbol": symbol}, signed=True)
+
+    async def get_open_orders(self, symbol: Optional[str] = None) -> list:
+        """Query current open standard orders (Weight: 1 with symbol, 40 without symbol)."""
+        params = {"symbol": symbol} if symbol else None
+        return await self.get("/fapi/v1/openOrders", params, signed=True)
+
+    async def get_open_algo_orders(self, symbol: Optional[str] = None) -> list:
+        """Query current open conditional/algo orders (Weight: 1 with symbol, 40 without symbol)."""
+        params = {"symbol": symbol} if symbol else None
+        return await self.get("/fapi/v1/openAlgoOrders", params, signed=True)
+
+    async def get_order(
+        self,
+        symbol: str,
+        order_id: Optional[int] = None,
+        orig_client_order_id: Optional[str] = None,
+    ) -> dict:
+        """Query a single standard order status by orderId or origClientOrderId (Weight: 1)."""
+        params: Dict[str, Any] = {"symbol": symbol}
+        if order_id is not None:
+            params["orderId"] = order_id
+        if orig_client_order_id is not None:
+            params["origClientOrderId"] = orig_client_order_id
+        return await self.get("/fapi/v1/order", params, signed=True)
+
+    async def cancel_order(self, symbol: str, order_id: int) -> dict:
+        """Cancel a single standard order (DELETE /fapi/v1/order, Weight: 1)."""
+        return await self.delete("/fapi/v1/order", {"symbol": symbol, "orderId": order_id}, signed=True)
+
+    async def cancel_algo_order(self, algo_id: int, symbol: Optional[str] = None) -> dict:
+        """Cancel a single conditional/algo order (DELETE /fapi/v1/algoOrder, Weight: 1)."""
+        params: Dict[str, Any] = {"algoId": algo_id}
+        if symbol:
+            params["symbol"] = symbol
+        return await self.delete("/fapi/v1/algoOrder", params, signed=True)
     
     async def get_user_trades(self, symbol: str, start_time: int = None,
                              limit: int = 50) -> list:

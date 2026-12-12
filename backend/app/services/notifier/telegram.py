@@ -109,6 +109,10 @@ class TelegramNotifier:
         
         return await self._send_message(text)
     
+    async def send_html(self, text: str) -> SendResult:
+        """Send a pre-formatted HTML message directly (e.g. limit order fill notice)."""
+        return await self._send_message(text)
+
     async def test(self) -> SendResult:
         """Send test message"""
         text = "✅ Telegram 通知测试成功\n币安合约监控"

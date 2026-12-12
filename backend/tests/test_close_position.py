@@ -17,11 +17,21 @@ import httpx
 import pytest
 
 from app.api.accounts import _run_account_permission_test
-from app.api.positions import ClosePositionRequest, _account_can_trade, close_position
+from app.api.positions import (
+    CancelOpenOrderRequest,
+    ClosePositionRequest,
+    _account_can_trade,
+    cancel_open_order,
+    close_position,
+)
 from app.services.binance.rest import BinanceAPIError
 from app.services.position_closer import (
+    align_price_to_tick_size,
+    build_limit_close_order_params,
     build_market_close_order_params,
+    close_position_limit,
     close_position_market,
+    find_conflicting_close_order,
     split_quantity_by_max_qty,
 )
 
@@ -292,3 +302,332 @@ def test_audit_logger_isolated_to_trading_log(tmp_path):
     content = trading_file.read_text(encoding="utf-8")
     assert "CLOSE_POSITION status=FILLED symbol=EDENUSDT qty=2186" in content
     assert "regular runtime noise" not in content
+
+
+def test_limit_close_params_and_tick_size_alignment():
+    assert align_price_to_tick_size(Decimal("0.11437"), Decimal("0.0001")) == "0.1143"
+    assert align_price_to_tick_size(Decimal("123.43"), Decimal("0.05")) == "123.4"
+    with pytest.raises(ValueError, match="最小变动单位"):
+        align_price_to_tick_size(Decimal("0.00001"), Decimal("0.0001"))
+
+    p_oneway = build_limit_close_order_params("EDENUSDT", "BOTH", "-2186", "0.1050")
+    assert p_oneway["type"] == "LIMIT"
+    assert p_oneway["timeInForce"] == "GTC"
+    assert p_oneway["side"] == "BUY"
+    assert p_oneway["price"] == "0.1050"
+    assert p_oneway["reduceOnly"] == "true"
+    assert "positionSide" not in p_oneway
+
+    p_hedge = build_limit_close_order_params("ETHUSDT", "LONG", "1.5", "3200.5")
+    assert p_hedge["type"] == "LIMIT"
+    assert p_hedge["side"] == "SELL"
+    assert p_hedge["positionSide"] == "LONG"
+    assert "reduceOnly" not in p_hedge
+
+
+@pytest.mark.asyncio
+async def test_limit_close_blocks_duplicate_open_order_and_succeeds_when_clear(temp_master_key):
+    from app.security import AESCipher
+    from app.services import position_closer as pc_mod
+
+    cipher = AESCipher(temp_master_key)
+    k_enc, k_nonce = cipher.encrypt("k")
+    s_enc, s_nonce = cipher.encrypt("s")
+    account = {
+        "id": "acc-lim",
+        "label": "琦",
+        "api_key_enc": k_enc,
+        "api_key_nonce": k_nonce,
+        "api_secret_enc": s_enc,
+        "api_secret_nonce": s_nonce,
+    }
+
+    fake_client = AsyncMock()
+    fake_client.align_clock = AsyncMock()
+    fake_client.get_position_risk = AsyncMock(
+        return_value=[{"symbol": "EDENUSDT", "positionSide": "BOTH", "positionAmt": "-2186"}]
+    )
+    fake_client.get_exchange_info = AsyncMock(
+        return_value={
+            "symbols": [
+                {
+                    "symbol": "EDENUSDT",
+                    "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.0001"}],
+                }
+            ]
+        }
+    )
+    fake_client.close = AsyncMock()
+
+    # Case 1: duplicate reduceOnly BUY order already open -> raises ValueError (409)
+    fake_client.get_open_orders = AsyncMock(
+        return_value=[
+            {"orderId": 999, "symbol": "EDENUSDT", "side": "BUY", "positionSide": "BOTH", "reduceOnly": True, "price": "0.1050"}
+        ]
+    )
+
+    orig_key_path = pc_mod.config.MASTER_KEY_PATH
+    pc_mod.config.MASTER_KEY_PATH = temp_master_key
+    pc_mod._symbol_filters_cache.clear()
+    pc_mod._symbol_filters_loaded_at = 0.0
+    try:
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            with pytest.raises(ValueError, match="已有平仓挂单 #999"):
+                await close_position_limit(account=account, symbol="EDENUSDT", price="0.1020", position_side="BOTH")
+
+        # Case 2: no conflicting open order -> aligns tickSize & places LIMIT GTC order
+        fake_client.get_open_orders = AsyncMock(return_value=[])
+        fake_client.place_order = AsyncMock(
+            return_value={"orderId": 1001, "status": "NEW", "origQty": "2186", "executedQty": "0", "avgPrice": "0"}
+        )
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            res = await close_position_limit(account=account, symbol="EDENUSDT", price="0.10237", position_side="BOTH")
+            assert res["success"] is True
+            assert res["order_type"] == "LIMIT"
+            assert res["status"] == "NEW"
+            assert res["price"] == 0.1023
+            assert res["order_ids"] == [1001]
+    finally:
+        pc_mod.config.MASTER_KEY_PATH = orig_key_path
+
+
+@pytest.mark.asyncio
+async def test_cancel_open_order_403_clear_message():
+    from app.api import positions as pos_api
+
+    readonly_acc = {
+        "id": "acc-ro",
+        "label": "只读",
+        "permissions": json.dumps({"enableFutures": False, "enableWithdrawals": False}),
+    }
+    with patch.object(pos_api, "get_read_conn"), patch.object(
+        pos_api.AccountsRepository, "get_by_id", return_value=readonly_acc
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await cancel_open_order(
+                CancelOpenOrderRequest(account_id="acc-ro", symbol="EDENUSDT", order_id="1001"),
+                username="admin",
+            )
+        assert exc.value.status_code == 403
+        assert "无法撤单" in exc.value.detail
+        assert "币安 App" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_limit_order_tracker_multi_order_keys_and_fill_tg(temp_master_key):
+    from app.security import AESCipher
+    from app.services import limit_order_tracker as lot_mod
+    from app.services.limit_order_tracker import LimitOrderTracker, format_limit_fill_tg_html
+
+    # Verify HTML formatting includes estimated PnL
+    msg_html = format_limit_fill_tg_html("琦", "EDENUSDT", "BUY", 2186, 0.105, 1001, entry_price=0.11432)
+    assert "限价平仓已成交" in msg_html
+    assert "EDENUSDT" in msg_html
+    assert "+20.37 USDT" in msg_html
+
+    cipher = AESCipher(temp_master_key)
+    k_enc, k_nonce = cipher.encrypt("k")
+    s_enc, s_nonce = cipher.encrypt("s")
+    account = {
+        "id": "acc-1",
+        "label": "琦",
+        "api_key_enc": k_enc,
+        "api_key_nonce": k_nonce,
+        "api_secret_enc": s_enc,
+        "api_secret_nonce": s_nonce,
+    }
+
+    tracker = LimitOrderTracker()
+    # Two orders on same account & symbol have distinct keys (account|symbol|order_id)
+    k1 = tracker.track("acc-1", "琦", "EDENUSDT", 1001, "BUY", "BOTH", 2186, 0.105, entry_price=0.11432)
+    k2 = tracker.track("acc-1", "琦", "EDENUSDT", 1002, "BUY", "BOTH", 1000, 0.100, entry_price=0.11432)
+    assert k1 != k2
+    assert len(tracker._orders) == 2
+
+    fake_client = AsyncMock()
+    fake_client.align_clock = AsyncMock()
+    fake_client.get_order = AsyncMock(
+        side_effect=[
+            {"orderId": 1001, "status": "FILLED", "executedQty": "2186", "avgPrice": "0.105"},
+            {"orderId": 1002, "status": "CANCELED", "executedQty": "0", "avgPrice": "0"},
+        ]
+    )
+    fake_client.close = AsyncMock()
+    tg_mock = AsyncMock(return_value=True)
+
+    orig_key_path = lot_mod.config.MASTER_KEY_PATH
+    lot_mod.config.MASTER_KEY_PATH = temp_master_key
+    try:
+        with (
+            patch.object(lot_mod, "get_read_conn"),
+            patch.object(lot_mod.AccountsRepository, "get_by_id", return_value=account),
+            patch.object(lot_mod, "BinanceRESTClient", return_value=fake_client),
+            patch.object(lot_mod, "send_limit_fill_telegram", new=tg_mock),
+        ):
+            filled = await tracker.poll_once()
+    finally:
+        lot_mod.config.MASTER_KEY_PATH = orig_key_path
+
+    assert filled == 1
+    assert len(tracker._orders) == 0  # both FILLED and CANCELED removed
+    tg_mock.assert_awaited_once()
+
+
+def test_binance_unknown_outcome_classification():
+    assert BinanceAPIError(503, None, "Unknown error, please check your request").is_unknown_outcome is True
+    assert BinanceAPIError(503, None, "Service Unavailable").is_unknown_outcome is False
+    assert BinanceAPIError(400, -1006, "UNEXPECTED_RESP").is_unknown_outcome is True
+    assert BinanceAPIError(400, -1007, "TIMEOUT").is_unknown_outcome is True
+    assert BinanceAPIError(400, -2015, "Invalid API-key").is_unknown_outcome is False
+
+
+@pytest.mark.asyncio
+async def test_algo_cancel_2011_warns_when_algo_orders_still_remain():
+    from app.services.position_closer import _cancel_symbol_orders_best_effort
+
+    fake_client = AsyncMock()
+    fake_client.cancel_all_open_orders = AsyncMock(return_value={"code": 200})
+    fake_client.cancel_all_algo_open_orders = AsyncMock(
+        side_effect=BinanceAPIError(400, -2011, "CANCEL_REJECTED")
+    )
+    fake_client.get_open_algo_orders = AsyncMock(return_value=[{"algoId": 777}])
+
+    ok, warn = await _cancel_symbol_orders_best_effort(fake_client, "琦", "EDENUSDT")
+    assert ok is False
+    assert warn is not None and "条件单撤销未确认" in warn
+
+
+@pytest.mark.asyncio
+async def test_broadcaster_queues_discrete_alerts_without_overwriting():
+    from app.services.broadcaster import Broadcaster
+
+    b = Broadcaster()
+    await b.broadcast("alert", {"symbol": "BTCUSDT"})
+    await b.broadcast("alert", {"symbol": "ETHUSDT"})
+    await b.broadcast("rates", [{"symbol": "BTCUSDT"}])
+    await b.broadcast("rates", [{"symbol": "ETHUSDT"}])
+
+    assert len(b.pending_events) == 2
+    assert len(b.pending_messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_unknown_recovery_checks_real_status_and_executed_qty(temp_master_key):
+    from app.security import AESCipher
+    from app.services import position_closer as pc_mod
+    from app.services.position_closer import UnknownExecutionError
+
+    cipher = AESCipher(temp_master_key)
+    k_enc, k_nonce = cipher.encrypt("k")
+    s_enc, s_nonce = cipher.encrypt("s")
+    account = {
+        "id": "acc-rec",
+        "label": "琦",
+        "api_key_enc": k_enc,
+        "api_key_nonce": k_nonce,
+        "api_secret_enc": s_enc,
+        "api_secret_nonce": s_nonce,
+    }
+
+    fake_client = AsyncMock()
+    fake_client.align_clock = AsyncMock()
+    fake_client.get_position_risk = AsyncMock(
+        return_value=[{"symbol": "EDENUSDT", "positionSide": "BOTH", "positionAmt": "10"}]
+    )
+    fake_client.place_order = AsyncMock(
+        side_effect=BinanceAPIError(503, None, "Unknown error, please check")
+    )
+    fake_client.close = AsyncMock()
+
+    orig_key_path = pc_mod.config.MASTER_KEY_PATH
+    pc_mod.config.MASTER_KEY_PATH = temp_master_key
+    try:
+        # 1) Market recovery returns NEW with executedQty=0 -> MUST raise UnknownExecutionError (not filled 10!)
+        fake_client.get_order = AsyncMock(
+            return_value={"orderId": 201, "status": "NEW", "executedQty": "0", "avgPrice": "0"}
+        )
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            with pytest.raises(UnknownExecutionError, match="尚未确认成交"):
+                await close_position_market(account=account, symbol="EDENUSDT", cancel_open_orders=False)
+
+        # 2) Market recovery returns EXPIRED with executedQty=0 -> MUST raise LookupError (not filled 10!)
+        fake_client.get_order = AsyncMock(
+            return_value={"orderId": 202, "status": "EXPIRED", "executedQty": "0", "avgPrice": "0"}
+        )
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            with pytest.raises(LookupError, match="未成交"):
+                await close_position_market(account=account, symbol="EDENUSDT", cancel_open_orders=False)
+
+        # 3) Market recovery returns PARTIALLY_FILLED 3/10 -> MUST mark partial=True, executed_qty=3
+        fake_client.get_order = AsyncMock(
+            return_value={"orderId": 203, "status": "PARTIALLY_FILLED", "executedQty": "3", "avgPrice": "0.12"}
+        )
+        with (
+            patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client),
+            patch.object(pc_mod, "_refresh_account_after_close", new=AsyncMock()),
+        ):
+            res = await close_position_market(account=account, symbol="EDENUSDT", cancel_open_orders=False)
+            assert res["partial"] is True
+            assert res["executed_qty"] == 3.0
+
+        # 4) Direction flip guard: expected SHORT but live is +10 LONG -> ValueError (409)
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            with pytest.raises(ValueError, match="持仓方向已反转"):
+                await close_position_market(
+                    account=account,
+                    symbol="EDENUSDT",
+                    cancel_open_orders=False,
+                    expected_direction="SHORT",
+                )
+
+        # 5) Limit recovery returns CANCELED with executedQty=0 -> MUST fail, not track
+        fake_client.get_open_orders = AsyncMock(return_value=[])
+        fake_client.get_exchange_info = AsyncMock(
+            return_value={"symbols": [{"symbol": "EDENUSDT", "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.0001"}]}]}
+        )
+        fake_client.get_order = AsyncMock(
+            return_value={"orderId": 204, "status": "CANCELED", "origQty": "10", "executedQty": "0", "avgPrice": "0"}
+        )
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            with pytest.raises(LookupError, match="未挂出"):
+                await close_position_limit(account=account, symbol="EDENUSDT", price="0.15")
+            assert len(pc_mod.limit_order_tracker._orders) == 0
+    finally:
+        pc_mod.config.MASTER_KEY_PATH = orig_key_path
+
+
+@pytest.mark.asyncio
+async def test_open_orders_reports_partial_errors_when_binance_fails(temp_master_key):
+    from app.security import AESCipher
+    from app.services import position_closer as pc_mod
+
+    cipher = AESCipher(temp_master_key)
+    k_enc, k_nonce = cipher.encrypt("k")
+    s_enc, s_nonce = cipher.encrypt("s")
+    account = {
+        "id": "acc-err",
+        "label": "琦",
+        "api_key_enc": k_enc,
+        "api_key_nonce": k_nonce,
+        "api_secret_enc": s_enc,
+        "api_secret_nonce": s_nonce,
+        "permissions": "{}",
+    }
+
+    fake_client = AsyncMock()
+    fake_client.align_clock = AsyncMock()
+    fake_client.get_open_orders = AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
+    fake_client.get_open_algo_orders = AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
+    fake_client.close = AsyncMock()
+
+    orig_key_path = pc_mod.config.MASTER_KEY_PATH
+    pc_mod.config.MASTER_KEY_PATH = temp_master_key
+    try:
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            items, errors = await pc_mod.list_open_orders_for_accounts([account])
+    finally:
+        pc_mod.config.MASTER_KEY_PATH = orig_key_path
+
+    assert items == []
+    assert len(errors) == 2
+    assert {e["source"] for e in errors} == {"standard", "algo"}

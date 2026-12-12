@@ -82,6 +82,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     
                     if msg.get("type") == "pong":
                         last_pong = asyncio.get_event_loop().time()
+                    elif msg.get("type") == "ping":
+                        last_pong = asyncio.get_event_loop().time()
+                        await websocket.send_text(json.dumps({"type": "pong"}))
                     
                     # Check if pong timeout (60s)
                     if asyncio.get_event_loop().time() - last_pong > 60:

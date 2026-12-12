@@ -63,22 +63,22 @@ class AccountsSyncService:
             await execute_write(AccountBalanceRepository.upsert_balance, account_id, balance)
             await execute_write(AccountsRepository.update_sync_status, account_id, now, None)
             
-            # Check if positions changed (detect per-symbol changes)
+            # Check if positions changed (detect per-(symbol, position_side) changes for Hedge Mode)
             current_positions = {
-                p['symbol']: p['position_amt'] for p in positions
+                (p['symbol'], p.get('position_side', 'BOTH')): p['position_amt'] for p in positions
             }
             prev_positions = self.prev_positions.get(account_id, {})
             
             # Detect changed symbols
             changed_symbols = set()
-            for symbol, amt in current_positions.items():
-                if symbol not in prev_positions or prev_positions[symbol] != amt:
-                    changed_symbols.add(symbol)
+            for key, amt in current_positions.items():
+                if key not in prev_positions or prev_positions[key] != amt:
+                    changed_symbols.add(key[0])
             
             # Also track symbols that disappeared
-            for symbol in prev_positions:
-                if symbol not in current_positions:
-                    changed_symbols.add(symbol)
+            for key in prev_positions:
+                if key not in current_positions:
+                    changed_symbols.add(key[0])
             
             self.prev_positions[account_id] = current_positions
             
@@ -100,7 +100,7 @@ class AccountsSyncService:
         
         except Exception as e:
             logger.error(f"Account sync failed: {account['label']} - {e}")
-            await execute_write(AccountsRepository.update_sync_status, account_id, int(time.time() * 1000), str(e))
+            await execute_write(AccountsRepository.update_sync_status, account_id, None, str(e))
             return False
         finally:
             if client is not None:

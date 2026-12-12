@@ -54,21 +54,24 @@ def temp_master_key():
 
 @pytest.fixture(autouse=True)
 def clean_registry():
-    """Reset global MarketRegistry & PriceWindowStore singletons between tests."""
+    """Reset global MarketRegistry, PriceWindowStore & LimitOrderTracker singletons between tests."""
     from app.services.registry import registry
     from app.services.price_window import price_window_store
+    from app.services.limit_order_tracker import limit_order_tracker
 
     with registry._lock:
         registry._rates.clear()
         registry._stale = False
         registry._last_update = 0
     price_window_store.clear()
+    limit_order_tracker.clear()
     yield
     with registry._lock:
         registry._rates.clear()
         registry._stale = False
         registry._last_update = 0
     price_window_store.clear()
+    limit_order_tracker.clear()
 
 
 @pytest.fixture

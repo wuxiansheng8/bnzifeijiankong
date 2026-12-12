@@ -14,6 +14,7 @@ from app.services.broadcaster import broadcaster
 from app.services.market_ws import market_ws_service
 from app.services.evaluator import evaluator_service
 from app.services.price_evaluator import price_evaluator_service
+from app.services.limit_order_tracker import limit_order_tracker
 from app.services.accounts import AccountsSyncService
 from app.services.housekeeping import housekeeping_service
 from app.services.notifier_worker import NotifierWorkerService
@@ -80,6 +81,11 @@ async def lifespan(app: FastAPI):
     task6 = asyncio.create_task(price_evaluator_service.run())
     background_tasks.append(task6)
     logger.info("Started: price_evaluator")
+
+    # 7. Limit close order fill tracker (5s poll only when pending limit close orders exist)
+    task7 = asyncio.create_task(limit_order_tracker.run())
+    background_tasks.append(task7)
+    logger.info("Started: limit_order_tracker")
     
     logger.info("All background services started successfully")
     
@@ -93,6 +99,7 @@ async def lifespan(app: FastAPI):
     await market_ws_service.stop()
     await evaluator_service.stop()
     await price_evaluator_service.stop()
+    await limit_order_tracker.stop()
     await accounts_sync.stop()
     await notifier_worker.stop()
     await housekeeping_service.stop()

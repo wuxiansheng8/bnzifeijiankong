@@ -8,12 +8,18 @@ from loguru import logger
 class Broadcaster:
     """
     WebSocket broadcaster with 1-second throttling.
-    Merges multiple updates within 1s and broadcasts once.
+    - Coalesces high-frequency snapshot frames (`rates`, `positions`) by type.
+    - Queues discrete event frames (`alert`, `price_alert`, `log`) in order so multiple
+      alerts firing within the same second do not overwrite each other.
     """
+
+    COALESCED_TYPES = frozenset({"rates", "positions"})
+    MAX_EVENT_BATCH = 200
     
     def __init__(self):
         self.connections: Set[asyncio.Queue] = set()
         self.pending_messages: Dict[str, dict] = {}
+        self.pending_events: list[dict] = []
         self.lock = asyncio.Lock()
         self.running = False
     
@@ -45,7 +51,12 @@ class Broadcaster:
         if status is not None:
             frame["status"] = status
         async with self.lock:
-            self.pending_messages[message_type] = frame
+            if message_type in self.COALESCED_TYPES:
+                self.pending_messages[message_type] = frame
+            else:
+                if len(self.pending_events) >= self.MAX_EVENT_BATCH:
+                    self.pending_events.pop(0)
+                self.pending_events.append(frame)
     
     async def _broadcast_worker(self):
         """Background worker that broadcasts pending messages every 1s"""
@@ -54,11 +65,12 @@ class Broadcaster:
                 await asyncio.sleep(1.0)
                 
                 async with self.lock:
-                    if not self.pending_messages:
+                    if not self.pending_messages and not self.pending_events:
                         continue
                     
-                    messages = list(self.pending_messages.values())
+                    messages = list(self.pending_messages.values()) + list(self.pending_events)
                     self.pending_messages.clear()
+                    self.pending_events.clear()
                     
                     # Remove dead connections
                     dead_connections = set()

@@ -30,6 +30,7 @@ class AlertEvaluatorService:
         self.running = False
         self.evaluator = None
         self.recovery_counters: Dict[str, int] = {}  # (symbol,kind,funding_time) -> consecutive recovery frames
+        self.last_recovery_ts: Dict[str, int] = {}   # (symbol,kind,funding_time) -> last evaluated market updated_at
         self.notifier_queue = asyncio.Queue()
     
     async def run(self):
@@ -101,12 +102,14 @@ class AlertEvaluatorService:
                     if is_recovered:
                         await self.handle_recovery(
                             symbol, rate, check_kind, funding_time,
-                            interval_hours, state, settings
+                            interval_hours, state, settings,
+                            market_updated_at=rate_data.get("updated_at", 0)
                         )
                     else:
                         # Reset recovery counter if not recovered
                         counter_key = f"{symbol}:{check_kind}:{funding_time}"
                         self.recovery_counters[counter_key] = 0
+                        self.last_recovery_ts.pop(counter_key, None)
         
         except Exception as e:
             logger.error(f"Symbol evaluation error {symbol}: {e}")
@@ -163,13 +166,14 @@ class AlertEvaluatorService:
                 db_module.write_connection.execute("BEGIN IMMEDIATE")
                 try:
                     if is_rebreach:
-                        # 保持 ok_sent 不变，避免破坏 FlashDuty 关灯状态
+                        # 重置 ok_sent=0 与 fired_at，确保二次触发后的 FlashDuty 关灯流程正常工作
                         db_module.write_connection.execute("""
                             UPDATE alert_state
                             SET status = 'breached', recovered_at = NULL,
+                                fired_at = ?, ok_sent = 0,
                                 last_rate = ?, updated_at = ?
                             WHERE symbol = ? AND kind = ? AND funding_time = ?
-                        """, (rate, now, symbol, kind, funding_time))
+                        """, (now, rate, now, symbol, kind, funding_time))
                     else:
                         AlertsRepository.insert_alert_state(
                             symbol, kind, funding_time, now, rate, auto_commit=False
@@ -218,10 +222,16 @@ class AlertEvaluatorService:
     
     async def handle_recovery(self, symbol: str, rate: float, kind: str,
                              funding_time: int, interval_hours: int, state: dict,
-                             settings: dict):
-        """Handle recovery detection (requires 2 consecutive frames)"""
+                             settings: dict, market_updated_at: int = 0):
+        """Handle recovery detection (requires 2 consecutive distinct market frames)"""
         try:
             counter_key = f"{symbol}:{kind}:{funding_time}"
+            
+            # Ignore unchanged stale market frame so one snapshot is not counted twice
+            if market_updated_at > 0 and self.last_recovery_ts.get(counter_key) == market_updated_at:
+                return
+            if market_updated_at > 0:
+                self.last_recovery_ts[counter_key] = market_updated_at
             
             # Increment recovery counter
             current_count = self.recovery_counters.get(counter_key, 0) + 1
@@ -240,7 +250,7 @@ class AlertEvaluatorService:
             if threshold is None:
                 # 对应阈值被清空关闭时，用 0.0 兜底避免写入 REAL NOT NULL 列失败
                 threshold = 0.0
-            channels = {"telegram": "queued"}  # TG only, not FD
+            channels = {"telegram": "queued"} if settings.get("tg_enabled") else {}  # TG only, respect tg_enabled
             channels_json = json.dumps(channels)
 
             # 同事务更新 alert_state='recovered'（不改写 ok_sent）并落库 recover 记录
@@ -262,20 +272,22 @@ class AlertEvaluatorService:
                     raise
 
             await db_module.execute_write(_write_recovery_tx)
+            self.last_recovery_ts.pop(counter_key, None)
             
-            # Queue TG notification only (not FlashDuty)
-            await self.notifier_queue.put({
-                "type": "recovery",
-                "symbol": symbol,
-                "rate": rate,
-                "kind": kind,
-                "threshold": threshold,
-                "interval_hours": interval_hours,
-                "funding_time": funding_time,
-                "alert_type": "recover",
-                "channels": channels,
-                "created_at": now
-            })
+            # Queue TG notification only if Telegram is enabled
+            if channels:
+                await self.notifier_queue.put({
+                    "type": "recovery",
+                    "symbol": symbol,
+                    "rate": rate,
+                    "kind": kind,
+                    "threshold": threshold,
+                    "interval_hours": interval_hours,
+                    "funding_time": funding_time,
+                    "alert_type": "recover",
+                    "channels": channels,
+                    "created_at": now
+                })
             
             # Broadcast to frontend
             await broadcaster.broadcast("alert", {

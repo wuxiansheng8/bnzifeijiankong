@@ -165,6 +165,15 @@ export class WsClient {
         this.handlers.onStatus?.(payload)
         break
       }
+      case 'ping': {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'pong' }))
+        }
+        break
+      }
+      case 'pong': {
+        break
+      }
       default:
         break
     }

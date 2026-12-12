@@ -136,11 +136,16 @@ export interface ClosePositionPayload {
   account_id: string;
   symbol: string;
   position_side: string;
-  cancel_open_orders: boolean;
+  order_type?: 'MARKET' | 'LIMIT';
+  price?: string;
+  cancel_open_orders?: boolean;
+  expected_direction?: 'LONG' | 'SHORT';
 }
 
 export interface ClosePositionResponse {
   success: boolean;
+  order_type?: 'MARKET' | 'LIMIT';
+  status?: string;
   partial?: boolean;
   partial_error?: string | null;
   account_id: string;
@@ -148,11 +153,52 @@ export interface ClosePositionResponse {
   symbol: string;
   position_side: string;
   side: string;
+  price?: number;
+  orig_qty?: number;
   executed_qty: number;
   avg_price: number;
   order_ids: number[];
   cancelled_open_orders: boolean;
   cancel_warning?: string | null;
+}
+
+export interface OpenOrderItem {
+  source: 'standard' | 'algo';
+  order_id: string;
+  account_id: string;
+  account_label: string;
+  can_trade: boolean;
+  symbol: string;
+  side: string;
+  position_side: string;
+  order_type: string;
+  price: number;
+  trigger_price: number;
+  orig_qty: number;
+  executed_qty: number;
+  reduce_only: boolean;
+  time: number;
+}
+
+export interface OpenOrderErrorItem {
+  account_id: string;
+  account_label?: string;
+  source: string;
+  message: string;
+}
+
+export interface OpenOrdersResponse {
+  items: OpenOrderItem[];
+  total: number;
+  partial?: boolean;
+  errors?: OpenOrderErrorItem[];
+}
+
+export interface CancelOpenOrderPayload {
+  account_id: string;
+  symbol: string;
+  order_id: string;
+  source: 'standard' | 'algo';
 }
 
 export interface PositionsResponse {
@@ -366,6 +412,18 @@ export const api = {
 
   async closePosition(payload: ClosePositionPayload): Promise<ClosePositionResponse> {
     return http.post<ClosePositionResponse>('/positions/close', payload).then((r) => r.data);
+  },
+
+  async openOrders(accountId?: string): Promise<OpenOrdersResponse> {
+    return http
+      .get<OpenOrdersResponse>('/open-orders', {
+        params: accountId ? { account_id: accountId } : undefined,
+      })
+      .then((r) => r.data);
+  },
+
+  async cancelOpenOrder(payload: CancelOpenOrderPayload): Promise<{ success: boolean }> {
+    return http.post<{ success: boolean }>('/open-orders/cancel', payload).then((r) => r.data);
   },
 };
 

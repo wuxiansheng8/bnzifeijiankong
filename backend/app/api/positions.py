@@ -14,7 +14,14 @@ from app.repository.account_balance_repo import AccountBalanceRepository
 from app.repository.trades_repo import TradesRepository
 from app.repository.accounts_repo import AccountsRepository
 from app.services.binance.rest import BinanceAPIError
-from app.services.position_closer import account_can_trade, close_position_market
+from app.services.position_closer import (
+    UnknownExecutionError,
+    account_can_trade,
+    cancel_single_open_order,
+    close_position_limit,
+    close_position_market,
+    list_open_orders_for_accounts,
+)
 
 
 router = APIRouter()
@@ -25,7 +32,17 @@ class ClosePositionRequest(BaseModel):
     account_id: str
     symbol: str
     position_side: str = "BOTH"
+    order_type: str = "MARKET"  # "MARKET" | "LIMIT"
+    price: Optional[str] = None
     cancel_open_orders: bool = True
+    expected_direction: Optional[str] = None  # "LONG" | "SHORT" from UI confirm dialog
+
+
+class CancelOpenOrderRequest(BaseModel):
+    account_id: str
+    symbol: str
+    order_id: str
+    source: str = "standard"  # "standard" | "algo"
 
 
 _account_can_trade = account_can_trade
@@ -90,7 +107,7 @@ async def get_positions(username: str = Depends(require_auth)):
 @router.post("/positions/close")
 async def close_position(req: ClosePositionRequest, username: str = Depends(require_auth)):
     """
-    Close a single futures position at MARKET price.
+    Close a single futures position at MARKET or LIMIT price.
     Re-queries Binance for live positionAmt and handles One-Way / Hedge modes safely.
     """
     with get_read_conn(config.DB_PATH) as conn:
@@ -105,42 +122,162 @@ async def close_position(req: ClosePositionRequest, username: str = Depends(requ
             detail="该账户未检测到可用的合约交易权限，请先到「全局设置」点击该账户的「检测」确认已开启合约且关闭提现",
         )
 
+    order_type = (req.order_type or "MARKET").strip().upper()
+    if order_type not in ("MARKET", "LIMIT"):
+        raise HTTPException(status_code=400, detail="不支持的平仓类型")
+
     try:
+        if order_type == "LIMIT":
+            if req.price is None or not str(req.price).strip():
+                raise HTTPException(status_code=400, detail="限价平仓必须填写委托价格")
+            return await close_position_limit(
+                account=account,
+                symbol=req.symbol,
+                price=str(req.price).strip(),
+                position_side=req.position_side,
+                operator=username,
+                expected_direction=req.expected_direction,
+            )
         return await close_position_market(
             account=account,
             symbol=req.symbol,
             position_side=req.position_side,
             cancel_open_orders=req.cancel_open_orders,
             operator=username,
+            expected_direction=req.expected_direction,
         )
+    except HTTPException:
+        raise
     except LookupError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except UnknownExecutionError as e:
+        audit_logger.warning(
+            f"CLOSE_POSITION orderType={order_type} status=UNKNOWN_EXECUTION operator={username} "
+            f"account={account['label']} account_id={account['id']} "
+            f"symbol={req.symbol} positionSide={req.position_side} err={e}"
+        )
+        raise HTTPException(status_code=504, detail=str(e))
     except httpx.TimeoutException as e:
         audit_logger.warning(
-            f"CLOSE_POSITION status=UNKNOWN_TIMEOUT operator={username} "
+            f"CLOSE_POSITION orderType={order_type} status=UNKNOWN_TIMEOUT operator={username} "
             f"account={account['label']} account_id={account['id']} "
             f"symbol={req.symbol} positionSide={req.position_side} err={e}"
         )
         raise HTTPException(
             status_code=504,
-            detail="平仓请求超时，订单可能已成交，请立即刷新页面或到币安 App 确认持仓",
+            detail="平仓请求超时，订单可能已成交或已挂出，请立即刷新页面或到币安 App 确认",
         )
     except BinanceAPIError as e:
+        if e.is_unknown_outcome:
+            audit_logger.warning(
+                f"CLOSE_POSITION orderType={order_type} status=UNKNOWN_EXECUTION operator={username} "
+                f"account={account['label']} account_id={account['id']} "
+                f"symbol={req.symbol} positionSide={req.position_side} code={e.code} msg={e.msg}"
+            )
+            raise HTTPException(
+                status_code=504,
+                detail=f"币安返回执行结果未知（{e}），订单可能已成交或已挂出，请立即刷新页面或到币安 App 确认",
+            )
         audit_logger.warning(
-            f"CLOSE_POSITION status=REJECTED operator={username} "
+            f"CLOSE_POSITION orderType={order_type} status=REJECTED operator={username} "
             f"account={account['label']} account_id={account['id']} "
             f"symbol={req.symbol} positionSide={req.position_side} code={e.code} msg={e.msg}"
         )
         if e.code == -2015:
             detail = f"币安拒绝下单（-2015）：请确认该 API Key 已开启「允许合约」并已绑定本服务器 IP 白名单（{e.msg}）"
         else:
-            detail = f"币安平仓失败 ({e.code})：{e.msg}" if e.code is not None else f"币安平仓失败：{e.msg}"
+            detail = f"币安下单失败 ({e.code})：{e.msg}" if e.code is not None else f"币安下单失败：{e.msg}"
         raise HTTPException(status_code=400, detail=detail)
     except Exception as e:
         logger.error(f"Close position unexpected error: {e}")
         raise HTTPException(status_code=500, detail=f"平仓请求异常：{str(e)}")
+
+
+@router.get("/open-orders")
+async def get_open_orders(
+    account_id: Optional[str] = Query(None),
+    username: str = Depends(require_auth),
+):
+    """
+    On-demand query of current open orders (standard + conditional/algo) across enabled accounts.
+    Not polled in the 3s background sync loop to conserve Binance REST weight.
+    """
+    with get_read_conn(config.DB_PATH) as conn:
+        enabled_accounts = AccountsRepository.get_enabled(conn)
+
+    if account_id:
+        enabled_accounts = [a for a in enabled_accounts if a["id"] == account_id]
+
+    items, errors = await list_open_orders_for_accounts(enabled_accounts)
+    return {
+        "items": items,
+        "total": len(items),
+        "partial": len(errors) > 0,
+        "errors": errors,
+    }
+
+
+@router.post("/open-orders/cancel")
+async def cancel_open_order(req: CancelOpenOrderRequest, username: str = Depends(require_auth)):
+    """Cancel a single standard or conditional/algo open order."""
+    with get_read_conn(config.DB_PATH) as conn:
+        account = AccountsRepository.get_by_id(conn, req.account_id)
+
+    if not account:
+        raise HTTPException(status_code=404, detail="账户不存在")
+
+    if not _account_can_trade(account.get("permissions")):
+        raise HTTPException(
+            status_code=403,
+            detail="该账户未开启合约权限，无法撤单；请先在全局设置检测权限，或直接到币安 App 操作",
+        )
+
+    try:
+        return await cancel_single_open_order(
+            account=account,
+            symbol=req.symbol,
+            order_id=req.order_id,
+            source=req.source,
+            operator=username,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except httpx.TimeoutException as e:
+        audit_logger.warning(
+            f"CANCEL_ORDER status=UNKNOWN_TIMEOUT operator={username} "
+            f"account={account['label']} account_id={account['id']} "
+            f"symbol={req.symbol} orderId={req.order_id} err={e}"
+        )
+        raise HTTPException(
+            status_code=504,
+            detail="撤单请求超时，挂单可能已撤销，请立即刷新页面或到币安 App 确认",
+        )
+    except BinanceAPIError as e:
+        if e.is_unknown_outcome:
+            audit_logger.warning(
+                f"CANCEL_ORDER status=UNKNOWN_EXECUTION operator={username} "
+                f"account={account['label']} account_id={account['id']} "
+                f"symbol={req.symbol} orderId={req.order_id} code={e.code} msg={e.msg}"
+            )
+            raise HTTPException(
+                status_code=504,
+                detail=f"币安返回撤单结果未知（{e}），挂单可能已撤销，请立即刷新页面或到币安 App 确认",
+            )
+        audit_logger.warning(
+            f"CANCEL_ORDER status=REJECTED operator={username} "
+            f"account={account['label']} account_id={account['id']} "
+            f"symbol={req.symbol} orderId={req.order_id} code={e.code} msg={e.msg}"
+        )
+        if e.code == -2015:
+            detail = f"币安拒绝撤单（-2015）：请确认该 API Key 已开启「允许合约」并已绑定本服务器 IP 白名单（{e.msg}）"
+        else:
+            detail = f"撤单失败 ({e.code})：{e.msg}" if e.code is not None else f"撤单失败：{e.msg}"
+        raise HTTPException(status_code=400, detail=detail)
+    except Exception as e:
+        logger.error(f"Cancel open order unexpected error: {e}")
+        raise HTTPException(status_code=500, detail=f"撤单请求异常：{str(e)}")
 
 
 @router.get("/trades")

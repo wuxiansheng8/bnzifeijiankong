@@ -139,21 +139,257 @@
                 {{ formatSignedUsd(row.position.unrealized_pnl) }}
               </td>
               <td class="action-col">
-                <n-button
-                  size="tiny"
-                  type="error"
-                  secondary
-                  :loading="closingKey === rowKey(row)"
-                  @click="openCloseModal(row)"
-                >
-                  市价平仓
-                </n-button>
+                <div class="action-btns">
+                  <n-button
+                    size="tiny"
+                    type="error"
+                    secondary
+                    :loading="closingKey === rowKey(row)"
+                    @click="openCloseModal(row)"
+                  >
+                    市价平仓
+                  </n-button>
+                  <n-button
+                    size="tiny"
+                    type="info"
+                    secondary
+                    :loading="limitSubmittingKey === rowKey(row)"
+                    @click="openLimitModal(row)"
+                  >
+                    限价平仓
+                  </n-button>
+                </div>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
     </GlassCard>
+
+    <!-- 当前挂单表 -->
+    <GlassCard title="当前挂单">
+      <template #extra>
+        <span class="count-badge tabular">{{ openOrders.length }} 笔</span>
+      </template>
+
+      <div v-if="openOrdersLoading && openOrders.length === 0 && !openOrdersError" class="empty-state">
+        加载中...
+      </div>
+      <div v-else-if="openOrdersError && openOrders.length === 0" class="empty-state error-state">
+        {{ openOrdersError }}
+      </div>
+      <div v-else-if="openOrders.length === 0" class="empty-state">
+        当前无挂单
+      </div>
+      <div v-else class="table-wrap">
+        <n-alert
+          v-if="openOrdersError"
+          type="warning"
+          :bordered="false"
+          class="close-warn-alert"
+          style="margin-bottom: 10px"
+        >
+          {{ openOrdersError }}（当前展示上次加载结果）
+        </n-alert>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>账户</th>
+              <th>交易对</th>
+              <th>类型</th>
+              <th>方向</th>
+              <th class="num">委托价 / 触发价</th>
+              <th class="num">数量</th>
+              <th>只减仓</th>
+              <th>挂单时间</th>
+              <th class="action-col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="ord in openOrders"
+              :key="orderKey(ord)"
+            >
+              <td>{{ ord.account_label }}</td>
+              <td class="symbol-cell">{{ ord.symbol }}</td>
+              <td>{{ orderTypeLabel(ord.order_type) }}</td>
+              <td>
+                <span
+                  class="side-tag"
+                  :style="{ color: orderSideInfo(ord).color }"
+                >
+                  {{ orderSideInfo(ord).label }}
+                </span>
+              </td>
+              <td class="num tabular">
+                <span v-if="ord.price > 0">{{ formatPrice(ord.price) }}</span>
+                <span v-else-if="ord.trigger_price > 0">触发 {{ formatPrice(ord.trigger_price) }}</span>
+                <span v-else>市价</span>
+              </td>
+              <td class="num tabular">
+                <span v-if="ord.orig_qty > 0">
+                  {{ formatNumber(ord.executed_qty, 4) }} / {{ formatNumber(ord.orig_qty, 4) }}
+                </span>
+                <span v-else>全部平仓</span>
+              </td>
+              <td>{{ ord.reduce_only ? '是' : '否' }}</td>
+              <td class="tabular">{{ formatTime(ord.time) }}</td>
+              <td class="action-col">
+                <n-popconfirm
+                  positive-text="确认撤单"
+                  negative-text="取消"
+                  @positive-click="handleCancelOrder(ord)"
+                >
+                  <template #trigger>
+                    <n-button
+                      size="tiny"
+                      type="warning"
+                      secondary
+                      :loading="cancellingOrderId === orderKey(ord)"
+                    >
+                      撤单
+                    </n-button>
+                  </template>
+                  确定撤销【{{ ord.account_label }}】{{ ord.symbol }} 挂单 #{{ ord.order_id }}？
+                </n-popconfirm>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </GlassCard>
+
+    <!-- 限价平仓弹窗 -->
+    <n-modal
+      v-model:show="limitModalVisible"
+      preset="card"
+      title="限价平仓"
+      class="close-modal"
+      :mask-closable="!limitSubmitting"
+      :closable="!limitSubmitting"
+    >
+      <div v-if="limitTarget" class="close-confirm-body">
+        <div class="close-summary-grid">
+          <div class="close-summary-item">
+            <span class="close-label">账户</span>
+            <span class="close-val">{{ limitTarget.accountLabel }}</span>
+          </div>
+          <div class="close-summary-item">
+            <span class="close-label">交易对 / 方向</span>
+            <span class="close-val">
+              <strong>{{ limitTarget.position.symbol }}</strong>
+              <span
+                class="side-tag"
+                :style="{ color: directionInfo(limitTarget.position).color, marginLeft: '6px' }"
+              >
+                {{ directionInfo(limitTarget.position).label }}
+              </span>
+            </span>
+          </div>
+          <div class="close-summary-item">
+            <span class="close-label">开仓均价 / 标记价</span>
+            <span class="close-val tabular">
+              {{ formatPrice(limitTarget.position.entry_price) }} /
+              {{ formatPrice(limitTarget.position.mark_price) }}
+            </span>
+          </div>
+          <div class="close-summary-item">
+            <span class="close-label">平仓数量</span>
+            <span class="close-val tabular">
+              {{ formatNumber(Math.abs(limitTarget.position.position_amt), 4) }}
+              （按币安实时持仓全平）
+            </span>
+          </div>
+        </div>
+
+        <div class="limit-price-block">
+          <div class="limit-price-header">
+            <span class="close-label">委托平仓价格 (USDT)</span>
+            <div class="quick-price-btns">
+              <n-button size="tiny" quaternary type="primary" @click="fillLimitPrice(limitTarget.position.entry_price)">
+                开仓价(保本)
+              </n-button>
+              <n-button size="tiny" quaternary type="primary" @click="fillLimitPrice(limitTarget.position.mark_price)">
+                当前标记价
+              </n-button>
+            </div>
+          </div>
+          <n-input
+            v-model:value="limitPriceInput"
+            placeholder="请输入期望平仓价格"
+            inputmode="decimal"
+            :disabled="limitSubmitting || !limitTarget.canTrade"
+          />
+        </div>
+
+        <div v-if="limitPreview" class="limit-pnl-preview">
+          <span class="close-label">预计平仓盈亏</span>
+          <div class="limit-pnl-values">
+            <span
+              class="limit-pnl-main tabular"
+              :style="{ color: pnlColor(limitPreview.pnl) }"
+            >
+              {{ formatSignedUsd(limitPreview.pnl) }} USDT
+            </span>
+            <span
+              v-if="limitPreview.roi !== null"
+              class="limit-pnl-roi tabular"
+              :style="{ color: pnlColor(limitPreview.pnl) }"
+            >
+              ({{ limitPreview.roi >= 0 ? '+' : '' }}{{ limitPreview.roi.toFixed(2) }}%)
+            </span>
+          </div>
+          <span class="limit-pnl-note">预估盈亏不含手续费与资金费率，价格提交时将自动对齐币安最小步长</span>
+        </div>
+
+        <n-alert
+          v-if="limitPreview?.willCrossMarket"
+          type="warning"
+          :bordered="false"
+          class="close-warn-alert"
+        >
+          注意：该价格已达到或优于当前标记价，提交后可能按市价立即成交（吃单）。
+        </n-alert>
+
+        <n-alert
+          v-if="limitPositionDrift"
+          :type="limitPositionDrift.blocked ? 'error' : 'warning'"
+          :bordered="false"
+          class="close-warn-alert"
+        >
+          {{ limitPositionDrift.message }}
+        </n-alert>
+
+        <n-alert
+          v-if="!limitTarget.canTrade"
+          type="error"
+          :bordered="false"
+          class="close-warn-alert"
+        >
+          该账户未检测到可用的合约交易权限，请先前往「全局设置」点击该账户的「检测」确认已开启合约且关闭提现。
+        </n-alert>
+
+        <div class="limit-safe-tip">
+          限价平仓仅提交新限价平仓单，不会撤销你原有的止盈/止损单；如需替换旧挂单，请先在「当前挂单」撤单。
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="close-modal-footer">
+          <n-button :disabled="limitSubmitting" @click="limitModalVisible = false">
+            取消
+          </n-button>
+          <n-button
+            type="primary"
+            :disabled="!limitTarget?.canTrade || !limitPreview || Boolean(limitPositionDrift?.blocked)"
+            :loading="limitSubmitting"
+            @click="confirmLimitClose"
+          >
+            确认限价平仓
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
 
     <!-- 市价平仓二次确认弹窗 -->
     <n-modal
@@ -205,6 +441,15 @@
         </div>
 
         <n-alert
+          v-if="closePositionDrift"
+          :type="closePositionDrift.blocked ? 'error' : 'warning'"
+          :bordered="false"
+          class="close-warn-alert"
+        >
+          {{ closePositionDrift.message }}
+        </n-alert>
+
+        <n-alert
           v-if="!closeTarget.canTrade"
           type="error"
           :bordered="false"
@@ -227,7 +472,7 @@
           </n-button>
           <n-button
             type="error"
-            :disabled="!closeTarget?.canTrade"
+            :disabled="!closeTarget?.canTrade || Boolean(closePositionDrift?.blocked)"
             :loading="closingSubmitting"
             @click="confirmClosePosition"
           >
@@ -296,10 +541,20 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { NAlert, NButton, NCheckbox, NModal, NRadioButton, NRadioGroup, useMessage } from 'naive-ui'
+import {
+  NAlert,
+  NButton,
+  NCheckbox,
+  NInput,
+  NModal,
+  NPopconfirm,
+  NRadioButton,
+  NRadioGroup,
+  useMessage,
+} from 'naive-ui'
 import GlassCard from '@/components/GlassCard.vue'
 import StatCard from '@/components/StatCard.vue'
-import { api, type PositionItem, type TradeItem } from '@/api/http'
+import { api, type OpenOrderItem, type PositionItem, type TradeItem } from '@/api/http'
 import { usePositionsStore } from '@/stores/positions'
 
 const COLOR_POS = '#16a34a'
@@ -326,6 +581,14 @@ const trades = ref<TradeRow[]>([])
 const tradesLoading = ref<boolean>(false)
 const refreshing = ref<boolean>(false)
 
+// 当前挂单状态
+const openOrders = ref<OpenOrderItem[]>([])
+const openOrdersLoading = ref<boolean>(false)
+const openOrdersError = ref<string | null>(null)
+const cancellingOrderId = ref<string | null>(null)
+let openOrdersReqSeq = 0
+let tradesReqSeq = 0
+
 // 市价平仓弹窗状态
 const closeModalVisible = ref<boolean>(false)
 const closeTarget = ref<PositionTableRow | null>(null)
@@ -333,7 +596,15 @@ const cancelOpenOrders = ref<boolean>(true)
 const closingSubmitting = ref<boolean>(false)
 const closingKey = ref<string | null>(null)
 
+// 限价平仓弹窗状态
+const limitModalVisible = ref<boolean>(false)
+const limitTarget = ref<PositionTableRow | null>(null)
+const limitPriceInput = ref<string>('')
+const limitSubmitting = ref<boolean>(false)
+const limitSubmittingKey = ref<string | null>(null)
+
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let openOrdersTimer: ReturnType<typeof setInterval> | null = null
 
 const syncText = computed<string>(() => {
   const ts = positionsStore.updatedAt
@@ -502,15 +773,20 @@ function tradeActionInfo(trade: TradeItem): { label: string; color: string } {
 }
 
 async function fetchTrades(): Promise<void> {
+  const seq = ++tradesReqSeq
   tradesLoading.value = true
   try {
     const accountId = selectedAccountId.value === 'all' ? undefined : selectedAccountId.value
     const res = await api.trades(accountId, 50)
+    if (seq !== tradesReqSeq) return
     trades.value = (res.items ?? []) as TradeRow[]
   } catch {
+    if (seq !== tradesReqSeq) return
     trades.value = []
   } finally {
-    tradesLoading.value = false
+    if (seq === tradesReqSeq) {
+      tradesLoading.value = false
+    }
   }
 }
 
@@ -522,11 +798,36 @@ async function safeFetchPositions(): Promise<void> {
   }
 }
 
+async function fetchOpenOrders(): Promise<void> {
+  const seq = ++openOrdersReqSeq
+  openOrdersLoading.value = true
+  try {
+    const accountId = selectedAccountId.value === 'all' ? undefined : selectedAccountId.value
+    const res = await api.openOrders(accountId)
+    if (seq !== openOrdersReqSeq) return
+    openOrders.value = res.items ?? []
+    if (res.partial && Array.isArray(res.errors) && res.errors.length > 0) {
+      openOrdersError.value = res.errors.map((e) => e.message).join('；')
+    } else if (res.partial) {
+      openOrdersError.value = '部分挂单查询失败，请点击右上角刷新重试'
+    } else {
+      openOrdersError.value = null
+    }
+  } catch (err: unknown) {
+    if (seq !== openOrdersReqSeq) return
+    openOrdersError.value = extractApiError(err, '当前挂单加载失败，请点击右上角刷新重试')
+  } finally {
+    if (seq === openOrdersReqSeq) {
+      openOrdersLoading.value = false
+    }
+  }
+}
+
 async function handleManualRefresh(): Promise<void> {
   if (refreshing.value) return
   refreshing.value = true
   try {
-    await Promise.all([safeFetchPositions(), fetchTrades()])
+    await Promise.all([safeFetchPositions(), fetchTrades(), fetchOpenOrders()])
   } finally {
     refreshing.value = false
   }
@@ -571,6 +872,7 @@ async function confirmClosePosition(): Promise<void> {
       symbol: target.position.symbol,
       position_side: target.position.position_side || 'BOTH',
       cancel_open_orders: cancelOpenOrders.value,
+      expected_direction: isLongPosition(target.position) ? 'LONG' : 'SHORT',
     })
     closeModalVisible.value = false
     const priceText = res.avg_price > 0 ? ` @ ${formatPrice(res.avg_price)}` : ''
@@ -587,7 +889,7 @@ async function confirmClosePosition(): Promise<void> {
     if (res.cancel_warning) {
       message.warning(`撤单提示：${res.cancel_warning}`)
     }
-    await Promise.all([safeFetchPositions(), fetchTrades()])
+    await Promise.all([safeFetchPositions(), fetchTrades(), fetchOpenOrders()])
   } catch (err: unknown) {
     message.error(extractApiError(err, '市价平仓失败'))
   } finally {
@@ -596,22 +898,232 @@ async function confirmClosePosition(): Promise<void> {
   }
 }
 
+function formatInputPrice(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return ''
+  return String(Number(val.toPrecision(8)))
+}
+
+function openLimitModal(row: PositionTableRow): void {
+  limitTarget.value = row
+  limitPriceInput.value = formatInputPrice(row.position.mark_price)
+  limitModalVisible.value = true
+}
+
+function fillLimitPrice(val: number): void {
+  limitPriceInput.value = formatInputPrice(val)
+}
+
+const limitPreview = computed<{
+  price: number
+  pnl: number
+  roi: number | null
+  willCrossMarket: boolean
+} | null>(() => {
+  const target = limitTarget.value
+  if (!target) return null
+  const parsed = Number(limitPriceInput.value.trim())
+  if (!Number.isFinite(parsed) || parsed <= 0) return null
+
+  const pos = target.position
+  const absQty = Math.abs(pos.position_amt)
+  if (absQty <= 0) return null
+
+  const isLong = isLongPosition(pos)
+  const pnl = isLong ? (parsed - pos.entry_price) * absQty : (pos.entry_price - parsed) * absQty
+  const margin = calcUsedMargin(pos)
+  const roi = margin > 0 ? (pnl / margin) * 100 : null
+  const willCrossMarket =
+    pos.mark_price > 0 && (isLong ? parsed <= pos.mark_price : parsed >= pos.mark_price)
+
+  return { price: parsed, pnl, roi, willCrossMarket }
+})
+
+async function confirmLimitClose(): Promise<void> {
+  const target = limitTarget.value
+  const preview = limitPreview.value
+  if (!target || !preview || limitSubmitting.value) return
+
+  const key = rowKey(target)
+  limitSubmitting.value = true
+  limitSubmittingKey.value = key
+  try {
+    const res = await api.closePosition({
+      account_id: target.accountId,
+      symbol: target.position.symbol,
+      position_side: target.position.position_side || 'BOTH',
+      order_type: 'LIMIT',
+      price: limitPriceInput.value.trim(),
+      expected_direction: isLongPosition(target.position) ? 'LONG' : 'SHORT',
+    })
+    limitModalVisible.value = false
+    const priceLabel = res.price ? formatPrice(res.price) : limitPriceInput.value.trim()
+    if (res.partial) {
+      message.warning(res.partial_error || `限价平仓单仅部分成交 ${res.symbol} ${formatNumber(res.executed_qty, 4)}`)
+    } else if (res.status === 'FILLED') {
+      message.success(
+        `限价平仓已立即成交 ${res.symbol} ${formatNumber(res.executed_qty, 4)} @ ${formatPrice(res.avg_price || res.price || preview.price)}`,
+      )
+    } else {
+      const oidText = res.order_ids?.[0] ? ` (#${res.order_ids[0]})` : ''
+      message.success(
+        `已挂出限价平仓单 ${res.symbol} ${formatNumber(res.orig_qty ?? Math.abs(target.position.position_amt), 4)} @ ${priceLabel}${oidText}`,
+      )
+    }
+    await Promise.all([safeFetchPositions(), fetchTrades(), fetchOpenOrders()])
+  } catch (err: unknown) {
+    message.error(extractApiError(err, '限价平仓提交失败'))
+  } finally {
+    limitSubmitting.value = false
+    limitSubmittingKey.value = null
+  }
+}
+
+function orderTypeLabel(orderType: string): string {
+  const map: Record<string, string> = {
+    LIMIT: '限价',
+    MARKET: '市价',
+    STOP: '止损限价',
+    STOP_MARKET: '止损市价',
+    TAKE_PROFIT: '止盈限价',
+    TAKE_PROFIT_MARKET: '止盈市价',
+    TRAILING_STOP_MARKET: '跟踪止损',
+  }
+  return map[orderType.toUpperCase()] || orderType
+}
+
+function orderSideInfo(ord: OpenOrderItem): { label: string; color: string } {
+  const side = ord.side.toUpperCase()
+  const pside = ord.position_side.toUpperCase()
+  if (pside === 'LONG') {
+    return side === 'SELL'
+      ? { label: '平多', color: COLOR_NEG }
+      : { label: '开多', color: COLOR_POS }
+  }
+  if (pside === 'SHORT') {
+    return side === 'BUY'
+      ? { label: '平空', color: COLOR_POS }
+      : { label: '开空', color: COLOR_NEG }
+  }
+  if (ord.reduce_only) {
+    return side === 'SELL'
+      ? { label: '平多', color: COLOR_NEG }
+      : { label: '平空', color: COLOR_POS }
+  }
+  return side === 'BUY'
+    ? { label: '买入', color: COLOR_POS }
+    : { label: '卖出', color: COLOR_NEG }
+}
+
+function orderKey(ord: OpenOrderItem): string {
+  return `${ord.account_id}-${ord.source}-${ord.symbol}-${ord.order_id}`
+}
+
+function findLivePosition(target: PositionTableRow | null): PositionItem | null {
+  if (!target) return null
+  const acc = positionsStore.accounts.find((a) => a.id === target.accountId)
+  if (!acc) return null
+  return (
+    acc.positions.find(
+      (p) => p.symbol === target.position.symbol && p.position_side === target.position.position_side,
+    ) ?? null
+  )
+}
+
+function computePositionDrift(
+  target: PositionTableRow | null,
+): { blocked: boolean; message: string } | null {
+  if (!target) return null
+  const live = findLivePosition(target)
+  if (!live || live.position_amt === 0) {
+    return { blocked: true, message: '最新同步显示该仓位已平仓或消失，无需重复提交。' }
+  }
+  const origAmt = target.position.position_amt
+  const liveAmt = live.position_amt
+  const origDir = origAmt > 0 ? '多' : '空'
+  const liveDir = liveAmt > 0 ? '多' : '空'
+  if (origDir !== liveDir) {
+    return {
+      blocked: true,
+      message: `持仓方向已反转（从「${origDir} ${formatNumber(Math.abs(origAmt), 4)}」变为「${liveDir} ${formatNumber(Math.abs(liveAmt), 4)}」），已禁止提交，请关闭弹窗后重新操作！`,
+    }
+  }
+  if (Math.abs(liveAmt) > Math.abs(origAmt)) {
+    return {
+      blocked: true,
+      message: `持仓数量已增加（从 ${formatNumber(Math.abs(origAmt), 4)} 增至 ${formatNumber(Math.abs(liveAmt), 4)}），已禁止提交，请关闭弹窗后重新确认！`,
+    }
+  }
+  if (Math.abs(liveAmt) < Math.abs(origAmt)) {
+    return {
+      blocked: false,
+      message: `注意：最新持仓数量已从 ${formatNumber(Math.abs(origAmt), 4)} 减至 ${formatNumber(Math.abs(liveAmt), 4)}，提交将按币安最新实时数量平仓。`,
+    }
+  }
+  return null
+}
+
+const closePositionDrift = computed(() =>
+  closeModalVisible.value ? computePositionDrift(closeTarget.value) : null,
+)
+const limitPositionDrift = computed(() =>
+  limitModalVisible.value ? computePositionDrift(limitTarget.value) : null,
+)
+
+async function handleCancelOrder(ord: OpenOrderItem): Promise<void> {
+  if (selectedAccountId.value !== 'all' && ord.account_id !== selectedAccountId.value) {
+    message.warning('当前视图已切换到其他账户，已拦截跨账户撤单，请刷新后重试')
+    return
+  }
+  const key = orderKey(ord)
+  cancellingOrderId.value = key
+  try {
+    await api.cancelOpenOrder({
+      account_id: ord.account_id,
+      symbol: ord.symbol,
+      order_id: ord.order_id,
+      source: ord.source,
+    })
+    message.success(`已撤销【${ord.account_label}】${ord.symbol} 挂单 #${ord.order_id}`)
+    await fetchOpenOrders()
+  } catch (err: unknown) {
+    message.error(extractApiError(err, '撤单失败'))
+  } finally {
+    cancellingOrderId.value = null
+  }
+}
+
 watch(selectedAccountId, () => {
+  // 切换账户时立刻清空旧账户挂单与成交，避免新账户加载超时时残留旧账户订单导致跨账户误撤
+  openOrders.value = []
+  openOrdersError.value = null
+  trades.value = []
   void fetchTrades()
+  void fetchOpenOrders()
 })
 
 onMounted(() => {
   void safeFetchPositions()
   void fetchTrades()
+  void fetchOpenOrders()
   pollTimer = setInterval(() => {
     void safeFetchPositions()
   }, 3000)
+  // 仅在浏览器标签页可见时每 30 秒低频刷新挂单，避免无谓消耗币安权重
+  openOrdersTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      void fetchOpenOrders()
+    }
+  }, 30000)
 })
 
 onUnmounted(() => {
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null
+  }
+  if (openOrdersTimer !== null) {
+    clearInterval(openOrdersTimer)
+    openOrdersTimer = null
   }
 })
 </script>
@@ -685,6 +1197,10 @@ onUnmounted(() => {
   font-size: 14px;
 }
 
+.error-state {
+  color: #ef4444;
+}
+
 .table-wrap {
   width: 100%;
   overflow-x: auto;
@@ -755,8 +1271,71 @@ onUnmounted(() => {
   text-align: center;
 }
 
+.action-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .close-modal {
-  width: min(440px, 92vw);
+  width: min(460px, 92vw);
+}
+
+.limit-price-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.limit-price-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.quick-price-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.limit-pnl-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.08);
+  font-size: 13px;
+}
+
+.limit-pnl-values {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.limit-pnl-main {
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.limit-pnl-roi {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.limit-pnl-note {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.limit-safe-tip {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
 }
 
 .close-confirm-body {

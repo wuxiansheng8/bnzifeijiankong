@@ -96,13 +96,24 @@ class AccountsRepository:
         return False
     
     @staticmethod
-    def update_sync_status(account_id: str, last_sync_at: int, 
+    def update_sync_status(account_id: str, last_sync_at: Optional[int], 
                           last_error: Optional[str] = None):
-        """Update account sync timestamp and error status"""
-        db_module.write_connection.execute("""
-            UPDATE accounts 
-            SET last_sync_at = ?, last_error = ?, updated_at = ?
-            WHERE id = ?
-        """, (last_sync_at, last_error, int(time.time() * 1000), account_id))
+        """
+        Update account sync timestamp and error status.
+        When last_sync_at is None (sync failed), preserve the previous successful last_sync_at.
+        """
+        now = int(time.time() * 1000)
+        if last_sync_at is None:
+            db_module.write_connection.execute("""
+                UPDATE accounts 
+                SET last_error = ?, updated_at = ?
+                WHERE id = ?
+            """, (last_error, now, account_id))
+        else:
+            db_module.write_connection.execute("""
+                UPDATE accounts 
+                SET last_sync_at = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+            """, (last_sync_at, last_error, now, account_id))
         
         db_module.write_connection.commit()
