@@ -6,6 +6,18 @@ from typing import Dict, Any, Optional
 from loguru import logger
 
 
+class BinanceAPIError(Exception):
+    """Structured error raised when Binance REST API returns a 4xx/5xx JSON error."""
+
+    def __init__(self, status_code: int, code: Optional[int], msg: str, url: str = ""):
+        self.status_code = status_code
+        self.code = code
+        self.msg = msg
+        self.url = url
+        detail = f"Binance API error ({code}): {msg}" if code is not None else f"HTTP {status_code}: {msg}"
+        super().__init__(detail)
+
+
 class BinanceRESTClient:
     """
     Async HTTP client for Binance Futures API with signature support.
@@ -44,12 +56,13 @@ class BinanceRESTClient:
             logger.error(f"Failed to align clock: {e}")
     
     def _sign(self, params: dict) -> dict:
-        """Generate signed parameters with timestamp"""
+        """Generate signed parameters with timestamp (returns a fresh dict)."""
+        signed_params = dict(params)
         # Add timestamp with offset compensation
-        params["timestamp"] = int(time.time() * 1000) + self.server_time_offset
+        signed_params["timestamp"] = int(time.time() * 1000) + self.server_time_offset
         
         # Build query string
-        query_string = "&".join(f"{k}={v}" for k, v in params.items())
+        query_string = "&".join(f"{k}={v}" for k, v in signed_params.items())
         
         # Generate signature
         signature = hmac.new(
@@ -58,16 +71,16 @@ class BinanceRESTClient:
             hashlib.sha256
         ).hexdigest()
         
-        params["signature"] = signature
-        return params
+        signed_params["signature"] = signature
+        return signed_params
     
     async def _request(self, method: str, url: str, params: dict = None,
-                      signed: bool = False, sapi: bool = False) -> dict:
+                      signed: bool = False, sapi: bool = False) -> Any:
         """
         Make HTTP request with optional signature.
-        Monitor X-MBX-USED-WEIGHT-1M header.
+        Monitor X-MBX-USED-WEIGHT-1M header and parse Binance JSON error codes.
         """
-        params = params or {}
+        params = dict(params) if params else {}
         
         headers = {}
         if self.api_key:
@@ -86,13 +99,33 @@ class BinanceRESTClient:
         if weight_used and int(weight_used) > 1800:
             logger.warning(f"High API weight usage: {weight_used}/2400 (warning only, no auto-throttling)")
         
-        response.raise_for_status()
+        if response.status_code >= 400:
+            err_code = None
+            err_msg = response.text
+            try:
+                body = response.json()
+                if isinstance(body, dict) and ("code" in body or "msg" in body):
+                    err_code = body.get("code")
+                    err_msg = str(body.get("msg") or response.text)
+            except Exception:
+                pass
+            raise BinanceAPIError(response.status_code, err_code, err_msg, url=url)
         return response.json()
     
     async def get(self, url: str, params: dict = None, signed: bool = False,
-                  sapi: bool = False) -> dict:
+                  sapi: bool = False) -> Any:
         """GET request"""
         return await self._request("GET", url, params, signed, sapi)
+
+    async def post(self, url: str, params: dict = None, signed: bool = False,
+                   sapi: bool = False) -> Any:
+        """POST request"""
+        return await self._request("POST", url, params, signed, sapi)
+
+    async def delete(self, url: str, params: dict = None, signed: bool = False,
+                     sapi: bool = False) -> Any:
+        """DELETE request"""
+        return await self._request("DELETE", url, params, signed, sapi)
     
     # Specific endpoints
     
@@ -108,13 +141,26 @@ class BinanceRESTClient:
         """Get all premium index (funding rates)"""
         return await self.get("/fapi/v1/premiumIndex")
     
-    async def get_position_risk(self) -> list:
+    async def get_position_risk(self, symbol: Optional[str] = None) -> list:
         """Get position risk (requires signature)"""
-        return await self.get("/fapi/v3/positionRisk", signed=True)
+        params = {"symbol": symbol} if symbol else None
+        return await self.get("/fapi/v3/positionRisk", params, signed=True)
     
     async def get_account(self) -> dict:
         """Get account information (requires signature)"""
         return await self.get("/fapi/v3/account", signed=True)
+    
+    async def place_order(self, params: dict) -> dict:
+        """Place a USD-M Futures order (POST /fapi/v1/order)."""
+        return await self.post("/fapi/v1/order", params, signed=True)
+
+    async def cancel_all_open_orders(self, symbol: str) -> dict:
+        """Cancel all standard open orders for a symbol (DELETE /fapi/v1/allOpenOrders)."""
+        return await self.delete("/fapi/v1/allOpenOrders", {"symbol": symbol}, signed=True)
+
+    async def cancel_all_algo_open_orders(self, symbol: str) -> dict:
+        """Cancel all conditional/algo open orders (STOP_MARKET, TAKE_PROFIT_MARKET, etc.) via DELETE /fapi/v1/algoOpenOrders."""
+        return await self.delete("/fapi/v1/algoOpenOrders", {"symbol": symbol}, signed=True)
     
     async def get_user_trades(self, symbol: str, start_time: int = None,
                              limit: int = 50) -> list:

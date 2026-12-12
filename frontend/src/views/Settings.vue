@@ -562,10 +562,16 @@ function getPermissionBadge(raw: PermissionsResult | string | null | undefined):
   if (parsed.enableWithdrawals === true || parsed.enableReading === false) {
     return { type: 'error', label: '已检测 · 异常', tooltip };
   }
-  if (parsed.enableFutures === true || parsed.enableSpotAndMarginTrading === true) {
+  if (
+    parsed.enableSpotAndMarginTrading === true ||
+    (parsed.enableFutures === true && parsed.ipRestrict === false)
+  ) {
     return { type: 'warning', label: '已检测 · 警告', tooltip };
   }
-  return { type: 'success', label: '已检测 · 安全', tooltip };
+  if (parsed.enableFutures === true) {
+    return { type: 'success', label: '已检测 · 可平仓', tooltip };
+  }
+  return { type: 'success', label: '已检测 · 只读', tooltip };
 }
 
 const permissionAlerts = computed<PermissionAlertItem[]>(() => {
@@ -588,25 +594,30 @@ const permissionAlerts = computed<PermissionAlertItem[]>(() => {
   if (res.enableWithdrawals === true) {
     alerts.push({ type: 'error', text: '检测到提现权限开启，禁止保存！' });
   }
-  if (res.enableFutures === true) {
+  if (res.enableFutures === true && res.ipRestrict === false) {
     alerts.push({
       type: 'warning',
-      text: '建议关闭合约交易权限（只读监控仅需开启「查询」即可读取持仓与成交）',
+      text: '已开启合约交易权限，强烈建议在币安绑定本服务器 IP 白名单',
     });
   }
   if (res.enableSpotAndMarginTrading === true) {
-    alerts.push({ type: 'warning', text: '建议关闭现货/杠杆交易权限' });
+    alerts.push({ type: 'warning', text: '建议关闭现货/杠杆交易权限（本系统不需要现货权限）' });
   }
 
   if (res.valid) {
-    const isAllSafe =
+    const canClose = res.enableFutures === true;
+    const isClean =
       res.enableReading === true &&
-      res.enableFutures === false &&
       res.enableWithdrawals === false &&
-      res.enableSpotAndMarginTrading === false;
+      res.enableSpotAndMarginTrading === false &&
+      (!canClose || res.ipRestrict !== false);
     alerts.push({
       type: 'success',
-      text: isAllSafe ? '检测通过（纯只读安全配置）' : '基础权限可用（请留意上方安全提醒）',
+      text: isClean
+        ? canClose
+          ? '检测通过（已开启合约权限，支持一键市价平仓）'
+          : '检测通过（纯只读安全配置；如需一键平仓请在币安开启「允许合约」并绑定 IP 白名单）'
+        : '基础权限可用（请留意上方安全提醒）',
     });
   }
 

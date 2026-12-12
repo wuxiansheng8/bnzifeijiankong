@@ -91,6 +91,7 @@
               <th class="num">持仓价值</th>
               <th class="num">占用保证金</th>
               <th class="num">浮盈亏</th>
+              <th class="action-col">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -137,11 +138,104 @@
               >
                 {{ formatSignedUsd(row.position.unrealized_pnl) }}
               </td>
+              <td class="action-col">
+                <n-button
+                  size="tiny"
+                  type="error"
+                  secondary
+                  :loading="closingKey === rowKey(row)"
+                  @click="openCloseModal(row)"
+                >
+                  市价平仓
+                </n-button>
+              </td>
             </tr>
           </tbody>
         </table>
       </div>
     </GlassCard>
+
+    <!-- 市价平仓二次确认弹窗 -->
+    <n-modal
+      v-model:show="closeModalVisible"
+      preset="card"
+      title="确认市价平仓"
+      class="close-modal"
+      :mask-closable="!closingSubmitting"
+      :closable="!closingSubmitting"
+    >
+      <div v-if="closeTarget" class="close-confirm-body">
+        <div class="close-summary-grid">
+          <div class="close-summary-item">
+            <span class="close-label">账户</span>
+            <span class="close-val">{{ closeTarget.accountLabel }}</span>
+          </div>
+          <div class="close-summary-item">
+            <span class="close-label">交易对 / 方向</span>
+            <span class="close-val">
+              <strong>{{ closeTarget.position.symbol }}</strong>
+              <span
+                class="side-tag"
+                :style="{ color: directionInfo(closeTarget.position).color, marginLeft: '6px' }"
+              >
+                {{ directionInfo(closeTarget.position).label }}
+              </span>
+            </span>
+          </div>
+          <div class="close-summary-item">
+            <span class="close-label">平仓数量</span>
+            <span class="close-val tabular">
+              {{ formatNumber(Math.abs(closeTarget.position.position_amt), 4) }}
+              （按币安实时持仓全平）
+            </span>
+          </div>
+          <div class="close-summary-item">
+            <span class="close-label">当前标记价</span>
+            <span class="close-val tabular">{{ formatPrice(closeTarget.position.mark_price) }}</span>
+          </div>
+          <div class="close-summary-item">
+            <span class="close-label">当前浮盈亏</span>
+            <span
+              class="close-val tabular pnl-cell"
+              :style="{ color: pnlColor(closeTarget.position.unrealized_pnl) }"
+            >
+              {{ formatSignedUsd(closeTarget.position.unrealized_pnl) }} USDT
+            </span>
+          </div>
+        </div>
+
+        <n-alert
+          v-if="!closeTarget.canTrade"
+          type="error"
+          :bordered="false"
+          class="close-warn-alert"
+        >
+          该账户未检测到可用的合约交易权限，请先前往「全局设置」点击该账户的「检测」确认已开启合约且关闭提现。
+        </n-alert>
+
+        <div class="close-checkbox-row">
+          <n-checkbox v-model:checked="cancelOpenOrders" :disabled="closingSubmitting || !closeTarget.canTrade">
+            先撤销该交易对全部挂单（普通限价单 + 止盈/止损条件单）再平仓
+          </n-checkbox>
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="close-modal-footer">
+          <n-button :disabled="closingSubmitting" @click="closeModalVisible = false">
+            取消
+          </n-button>
+          <n-button
+            type="error"
+            :disabled="!closeTarget?.canTrade"
+            :loading="closingSubmitting"
+            @click="confirmClosePosition"
+          >
+            确认市价全平
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
 
     <!-- 账户近期操作表 -->
     <GlassCard title="账户近期操作">
@@ -202,7 +296,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { NButton, NRadioButton, NRadioGroup } from 'naive-ui'
+import { NAlert, NButton, NCheckbox, NModal, NRadioButton, NRadioGroup, useMessage } from 'naive-ui'
 import GlassCard from '@/components/GlassCard.vue'
 import StatCard from '@/components/StatCard.vue'
 import { api, type PositionItem, type TradeItem } from '@/api/http'
@@ -219,16 +313,25 @@ interface TradeRow extends TradeItem {
 interface PositionTableRow {
   accountId: string
   accountLabel: string
+  canTrade: boolean
   position: PositionItem
   liqDistance: number | null
 }
 
 const positionsStore = usePositionsStore()
+const message = useMessage()
 
 const selectedAccountId = ref<string>('all')
 const trades = ref<TradeRow[]>([])
 const tradesLoading = ref<boolean>(false)
 const refreshing = ref<boolean>(false)
+
+// 市价平仓弹窗状态
+const closeModalVisible = ref<boolean>(false)
+const closeTarget = ref<PositionTableRow | null>(null)
+const cancelOpenOrders = ref<boolean>(true)
+const closingSubmitting = ref<boolean>(false)
+const closingKey = ref<string | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -282,6 +385,7 @@ const filteredPositions = computed<PositionTableRow[]>(() => {
       rows.push({
         accountId: acc.id,
         accountLabel: acc.label,
+        canTrade: Boolean(acc.can_trade),
         position: pos,
         liqDistance: calcLiqDistance(pos),
       })
@@ -425,6 +529,70 @@ async function handleManualRefresh(): Promise<void> {
     await Promise.all([safeFetchPositions(), fetchTrades()])
   } finally {
     refreshing.value = false
+  }
+}
+
+function rowKey(row: PositionTableRow): string {
+  return `${row.accountId}-${row.position.symbol}-${row.position.position_side}`
+}
+
+function openCloseModal(row: PositionTableRow): void {
+  closeTarget.value = row
+  cancelOpenOrders.value = true
+  closeModalVisible.value = true
+}
+
+function extractApiError(err: unknown, fallback: string): string {
+  if (typeof err === 'object' && err !== null) {
+    const maybe = err as { response?: { data?: { detail?: unknown; message?: unknown } }; message?: unknown }
+    if (typeof maybe.response?.data?.detail === 'string' && maybe.response.data.detail.trim()) {
+      return maybe.response.data.detail
+    }
+    if (typeof maybe.response?.data?.message === 'string' && maybe.response.data.message.trim()) {
+      return maybe.response.data.message
+    }
+    if (typeof maybe.message === 'string' && maybe.message.trim()) {
+      return maybe.message
+    }
+  }
+  return fallback
+}
+
+async function confirmClosePosition(): Promise<void> {
+  const target = closeTarget.value
+  if (!target || closingSubmitting.value) return
+
+  const key = rowKey(target)
+  closingSubmitting.value = true
+  closingKey.value = key
+  try {
+    const res = await api.closePosition({
+      account_id: target.accountId,
+      symbol: target.position.symbol,
+      position_side: target.position.position_side || 'BOTH',
+      cancel_open_orders: cancelOpenOrders.value,
+    })
+    closeModalVisible.value = false
+    const priceText = res.avg_price > 0 ? ` @ ${formatPrice(res.avg_price)}` : ''
+    const cancelText = res.cancelled_open_orders ? '（已先撤销该币挂单）' : ''
+    if (res.partial) {
+      message.warning(
+        `部分平仓已成交 ${res.symbol} ${formatNumber(res.executed_qty, 4)}${priceText}：${res.partial_error || '请检查剩余持仓'}`,
+      )
+    } else {
+      message.success(
+        `已市价平仓 ${res.symbol} ${formatNumber(res.executed_qty, 4)}${priceText}${cancelText}`,
+      )
+    }
+    if (res.cancel_warning) {
+      message.warning(`撤单提示：${res.cancel_warning}`)
+    }
+    await Promise.all([safeFetchPositions(), fetchTrades()])
+  } catch (err: unknown) {
+    message.error(extractApiError(err, '市价平仓失败'))
+  } finally {
+    closingSubmitting.value = false
+    closingKey.value = null
   }
 }
 
@@ -580,5 +748,59 @@ onUnmounted(() => {
 
 .pnl-cell {
   font-weight: 600;
+}
+
+.data-table th.action-col,
+.data-table td.action-col {
+  text-align: center;
+}
+
+.close-modal {
+  width: min(440px, 92vw);
+}
+
+.close-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.close-summary-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.close-summary-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.close-label {
+  color: var(--text-2);
+}
+
+.close-val {
+  color: var(--text-1);
+}
+
+.close-warn-alert {
+  font-size: 12px;
+}
+
+.close-checkbox-row {
+  padding-top: 2px;
+}
+
+.close-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
 }
 </style>

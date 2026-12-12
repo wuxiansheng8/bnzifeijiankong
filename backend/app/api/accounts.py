@@ -160,19 +160,19 @@ async def _run_account_permission_test(api_key: str, api_secret: str) -> Dict[st
 
             result["permissions"] = restrictions
 
-            # Hard blocks (只读监控仅需 enableReading，严禁开启提现)
+            # Hard blocks (必须有查询权限，严禁开启提现)
             if not enable_reading:
                 result["errors"].append("缺少查询权限 (enableReading)")
 
             if enable_withdrawals:
                 result["errors"].append("严重风险：提现权限已开启，禁止保存")
 
-            # Warnings (纯只读监控建议关闭所有交易权限；不因 IP 白名单触发警告)
-            if enable_futures:
-                result["warnings"].append("建议关闭合约交易权限（只读监控仅需开启「允许读取」即可同步持仓与成交）")
+            # Warnings (双模式标准：支持纯只读监控，也支持开启合约交易用于一键市价平仓)
+            if enable_futures and not ip_restrict:
+                result["warnings"].append("已开启合约交易权限，强烈建议在币安绑定本服务器 IP 白名单")
 
             if restrictions.get("enableSpotAndMarginTrading"):
-                result["warnings"].append("建议关闭现货/杠杆交易权限")
+                result["warnings"].append("建议关闭现货/杠杆交易权限（本系统不需要现货权限）")
 
             result["success"] = len(result["errors"]) == 0
 

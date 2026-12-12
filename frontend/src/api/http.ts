@@ -125,10 +125,34 @@ export interface AccountView {
   id: string;
   label: string;
   last_sync_at: number | null;
+  can_trade?: boolean;
   total_margin_balance: number;
   available_balance: number;
   total_unrealized_profit: number;
   positions: PositionItem[];
+}
+
+export interface ClosePositionPayload {
+  account_id: string;
+  symbol: string;
+  position_side: string;
+  cancel_open_orders: boolean;
+}
+
+export interface ClosePositionResponse {
+  success: boolean;
+  partial?: boolean;
+  partial_error?: string | null;
+  account_id: string;
+  account_label: string;
+  symbol: string;
+  position_side: string;
+  side: string;
+  executed_qty: number;
+  avg_price: number;
+  order_ids: number[];
+  cancelled_open_orders: boolean;
+  cancel_warning?: string | null;
 }
 
 export interface PositionsResponse {
@@ -338,6 +362,10 @@ export const api = {
 
   async logs(params: LogsQueryParams): Promise<{ items: LogItem[]; total?: number }> {
     return http.get<{ items: LogItem[]; total?: number }>('/logs', { params }).then((r) => r.data);
+  },
+
+  async closePosition(payload: ClosePositionPayload): Promise<ClosePositionResponse> {
+    return http.post<ClosePositionResponse>('/positions/close', payload).then((r) => r.data);
   },
 };
 

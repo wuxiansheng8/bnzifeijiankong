@@ -26,10 +26,15 @@ def buffer_sink(message):
         log_buffer.append(log_entry)
 
 
+# Dedicated logger bound for trading/close-position audit records (-> logs/trading.log)
+audit_logger = logger.bind(audit=True)
+
+
 def setup_logging():
     """
     Configure Loguru:
-    - File rotation: daily, 14 days retention
+    - File rotation: daily, 14 days retention (logs/app.log)
+    - Dedicated trading audit file: logs/trading.log (audit=True only, 365 days retention)
     - Stdout for Docker logs
     - In-memory ring buffer for WebSocket streaming
     """
@@ -52,6 +57,18 @@ def setup_logging():
         format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function} - {message}",
         level="INFO",
         enqueue=True  # Thread-safe
+    )
+
+    # Dedicated trading audit log (isolated from noisy runtime logs, 365 days retention)
+    logger.add(
+        "logs/trading.log",
+        rotation="10 MB",
+        retention="365 days",
+        compression="gz",
+        filter=lambda record: bool(record["extra"].get("audit")),
+        format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {message}",
+        level="INFO",
+        enqueue=True,
     )
     
     # Add custom sink for in-memory buffer
