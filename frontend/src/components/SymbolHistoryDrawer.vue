@@ -56,7 +56,7 @@ let rateChart: EChartsType | null = null
 let priceChart: EChartsType | null = null
 let futuresFlowChart: EChartsType | null = null
 let spotFlowChart: EChartsType | null = null
-let connectedGroupId: string | null = null
+let syncCleanupFns: Array<() => void> = []
 let loadSeq = 0
 
 const hasPricePoints = computed<boolean>(() =>
@@ -188,6 +188,7 @@ function buildNetFlowOption(
   }))
 
   return {
+    animation: false,
     backgroundColor: 'transparent',
     textStyle: { color: textColor },
     dataZoom: buildSharedDataZoom(),
@@ -253,6 +254,7 @@ function buildLineChartOptions(
   ])
 
   const rateOption: EChartsCoreOption = {
+    animation: false,
     backgroundColor: 'transparent',
     textStyle: { color: textColor },
     dataZoom: buildSharedDataZoom(),
@@ -300,6 +302,7 @@ function buildLineChartOptions(
   }
 
   const priceOption: EChartsCoreOption = {
+    animation: false,
     backgroundColor: 'transparent',
     textStyle: { color: textColor },
     dataZoom: buildSharedDataZoom(),
@@ -381,61 +384,167 @@ function findNearestIndex(tsList: number[], targetTs: number): number {
   return lo
 }
 
-function bindCrossChartTipSync(): void {
-  const lineCharts = [rateChart, priceChart].filter((c): c is EChartsType => c !== null)
-  const flowEntries: Array<{ chart: EChartsType; tsList: number[] }> = []
+function clearChartSync(): void {
+  for (const fn of syncCleanupFns) {
+    try {
+      fn()
+    } catch {
+      // ignore disposed chart listener errors
+    }
+  }
+  syncCleanupFns = []
+}
+
+function bindCrossChartSync(): void {
+  clearChartSync()
+
+  const sortedPoints = [...points.value].sort((a, b) => a.ts - b.ts)
+  const lineTsList = sortedPoints.map((p) => toMs(p.ts))
+  const flowStepMs =
+    flowInterval.value === '15m'
+      ? 15 * 60_000
+      : flowInterval.value === '1h'
+        ? 60 * 60_000
+        : flowInterval.value === '4h'
+          ? 4 * 60 * 60_000
+          : 5 * 60_000
+
+  const entries: Array<{ chart: EChartsType; tsList: number[]; maxGapMs: number }> = []
+  if (rateChart && lineTsList.length > 0) {
+    entries.push({ chart: rateChart, tsList: lineTsList, maxGapMs: 15 * 60_000 })
+  }
+  if (priceChart && lineTsList.length > 0) {
+    entries.push({ chart: priceChart, tsList: lineTsList, maxGapMs: 15 * 60_000 })
+  }
   if (futuresFlowChart && futuresFlow.value?.items.length) {
-    flowEntries.push({
+    entries.push({
       chart: futuresFlowChart,
       tsList: futuresFlow.value.items.map((it) => toMs(it.ts)),
+      maxGapMs: Math.round(flowStepMs * 1.5),
     })
   }
   if (spotFlowChart && spotFlow.value?.items.length) {
-    flowEntries.push({
+    entries.push({
       chart: spotFlowChart,
       tsList: spotFlow.value.items.map((it) => toMs(it.ts)),
+      maxGapMs: Math.round(flowStepMs * 1.5),
     })
   }
-  if (lineCharts.length === 0 || flowEntries.length === 0) return
+  if (entries.length < 2) return
 
-  let syncing = false
-  for (const src of lineCharts) {
-    src.off('updateAxisPointer')
-    src.off('globalout')
+  // Shared guards across all charts: rAF coalescing + per-chart index dedup prevent stutter
+  let syncingZoom = false
+  let moveRafId: number | null = null
+  let zoomRafId: number | null = null
+  const lastTipIdx = new Map<EChartsType, number>()
 
-    src.on('updateAxisPointer', (evt: unknown) => {
-      if (syncing) return
-      const payload = evt as { axesInfo?: Array<{ axisDim?: string; value?: number }> }
-      const xInfo = payload.axesInfo?.find((a) => a.axisDim === 'x')
-      const ts = typeof xInfo?.value === 'number' ? xInfo.value : null
-      if (ts === null) return
+  syncCleanupFns.push(() => {
+    if (moveRafId !== null) {
+      cancelAnimationFrame(moveRafId)
+      moveRafId = null
+    }
+    if (zoomRafId !== null) {
+      cancelAnimationFrame(zoomRafId)
+      zoomRafId = null
+    }
+  })
 
-      syncing = true
-      try {
-        for (const target of flowEntries) {
-          const idx = findNearestIndex(target.tsList, ts)
-          if (idx >= 0) {
-            target.chart.dispatchAction({
+  function hideOtherTips(exclude: EChartsType): void {
+    for (const other of entries) {
+      if (other.chart === exclude) continue
+      if (lastTipIdx.get(other.chart) !== -1) {
+        lastTipIdx.set(other.chart, -1)
+        other.chart.dispatchAction({ type: 'hideTip' })
+      }
+    }
+  }
+
+  for (const srcEntry of entries) {
+    const zr = srcEntry.chart.getZr()
+
+    // ZRender mousemove only fires on real pointer movement (never on programmatic dispatchAction),
+    // which completely eliminates feedback loops and mismatched dataIndex broadcasts from echarts.connect.
+    const onMouseMove = (e: { offsetX: number; offsetY: number }) => {
+      const ox = e.offsetX
+      const oy = e.offsetY
+      if (moveRafId !== null) cancelAnimationFrame(moveRafId)
+      moveRafId = requestAnimationFrame(() => {
+        moveRafId = null
+        if (srcEntry.chart.isDisposed()) return
+        if (!srcEntry.chart.containPixel('grid', [ox, oy])) {
+          hideOtherTips(srcEntry.chart)
+          return
+        }
+        const coord = srcEntry.chart.convertFromPixel('grid', [ox, oy])
+        const ts =
+          Array.isArray(coord) && typeof coord[0] === 'number' && Number.isFinite(coord[0])
+            ? coord[0]
+            : null
+        if (ts === null) return
+
+        for (const other of entries) {
+          if (other.chart === srcEntry.chart || other.chart.isDisposed()) continue
+          const idx = findNearestIndex(other.tsList, ts)
+          const valid = idx >= 0 && Math.abs(other.tsList[idx] - ts) <= other.maxGapMs
+          const nextIdx = valid ? idx : -1
+          if (lastTipIdx.get(other.chart) === nextIdx) continue
+          lastTipIdx.set(other.chart, nextIdx)
+          if (valid) {
+            other.chart.dispatchAction({
               type: 'showTip',
               seriesIndex: 0,
               dataIndex: idx,
             })
+          } else {
+            other.chart.dispatchAction({ type: 'hideTip' })
           }
         }
-      } finally {
-        syncing = false
-      }
-    })
+      })
+    }
 
-    src.on('globalout', () => {
-      if (syncing) return
-      syncing = true
-      try {
-        for (const target of flowEntries) {
-          target.chart.dispatchAction({ type: 'hideTip' })
+    const onGlobalOut = () => {
+      if (moveRafId !== null) {
+        cancelAnimationFrame(moveRafId)
+        moveRafId = null
+      }
+      hideOtherTips(srcEntry.chart)
+    }
+
+    const onDataZoom = () => {
+      if (syncingZoom) return
+      if (zoomRafId !== null) cancelAnimationFrame(zoomRafId)
+      zoomRafId = requestAnimationFrame(() => {
+        zoomRafId = null
+        if (syncingZoom || srcEntry.chart.isDisposed()) return
+        const opt = srcEntry.chart.getOption() as { dataZoom?: Array<{ start?: number; end?: number }> }
+        const dz = opt.dataZoom?.[0]
+        if (!dz || typeof dz.start !== 'number' || typeof dz.end !== 'number') return
+        syncingZoom = true
+        try {
+          for (const other of entries) {
+            if (other.chart === srcEntry.chart || other.chart.isDisposed()) continue
+            other.chart.dispatchAction({
+              type: 'dataZoom',
+              dataZoomIndex: 0,
+              start: dz.start,
+              end: dz.end,
+            })
+          }
+        } finally {
+          syncingZoom = false
         }
-      } finally {
-        syncing = false
+      })
+    }
+
+    zr.on('mousemove', onMouseMove)
+    zr.on('globalout', onGlobalOut)
+    srcEntry.chart.on('datazoom', onDataZoom)
+
+    syncCleanupFns.push(() => {
+      if (!srcEntry.chart.isDisposed()) {
+        zr.off('mousemove', onMouseMove)
+        zr.off('globalout', onGlobalOut)
+        srcEntry.chart.off('datazoom', onDataZoom)
       }
     })
   }
@@ -480,25 +589,12 @@ function renderCharts(): void {
     spotFlowChart = null
   }
 
-  // Connect ALL active charts together so crosshair & dataZoom stay 100% synchronized
-  if (connectedGroupId) {
-    echarts.disconnect(connectedGroupId)
-    connectedGroupId = null
-  }
-  const activeCharts = [rateChart, priceChart, futuresFlowChart, spotFlowChart].filter(
-    (c): c is EChartsType => c !== null,
-  )
-  if (activeCharts.length >= 2) {
-    connectedGroupId = echarts.connect(activeCharts)
-  }
-  bindCrossChartTipSync()
+  // Synchronize crosshair tooltips & dataZoom across all active charts via ZRender mousemove + timestamp lookup
+  bindCrossChartSync()
 }
 
 function disposeCharts(): void {
-  if (connectedGroupId) {
-    echarts.disconnect(connectedGroupId)
-    connectedGroupId = null
-  }
+  clearChartSync()
   rateChart?.dispose()
   rateChart = null
   priceChart?.dispose()
