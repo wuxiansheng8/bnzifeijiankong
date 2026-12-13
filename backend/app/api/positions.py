@@ -91,6 +91,7 @@ async def get_positions(username: str = Depends(require_auth)):
             "id": acc_id,
             "label": acc["label"],
             "last_sync_at": acc.get("last_sync_at"),
+            "last_error": acc.get("last_error"),
             "can_trade": _account_can_trade(acc.get("permissions")),
             "total_margin_balance": balance.get("total_margin_balance", 0.0),
             "available_balance": balance.get("available_balance", 0.0),

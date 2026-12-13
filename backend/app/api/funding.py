@@ -49,7 +49,7 @@ def parse_taker_flow_klines(raw: list) -> Dict[str, Any]:
         })
 
     return {
-        "available": True,
+        "available": len(items) > 0,
         "items": items,
         "summary": {
             "buy": round(total_buy, 2),
@@ -104,11 +104,14 @@ async def get_taker_flow(
     if hours <= 48:
         interval = "5m"
         limit = max(1, min(1000, hours * 12))  # 48h => 576 candles (1 request)
-    else:
+    elif hours <= 240:
         interval = "15m"
         limit = max(1, min(1000, hours * 4))   # 7d => 672 candles (1 request)
+    else:
+        interval = "1h"
+        limit = max(1, min(1000, hours))       # up to 720h => 720 candles (1 request)
 
-    cache_key = (sym, interval, limit)
+    cache_key = (sym, interval, limit, hours)
     now = time.monotonic()
     cached = _flow_cache.get(cache_key)
     if cached and (now - cached[0]) < _FLOW_CACHE_TTL_SEC:

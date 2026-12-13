@@ -3,12 +3,15 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { NButton } from 'naive-ui'
 import GlassCard from '@/components/GlassCard.vue'
 import SymbolHistoryDrawer from '@/components/SymbolHistoryDrawer.vue'
+import { useFavoritesStore } from '@/stores/favorites'
 import {
   api,
   type PriceAlertConfig,
   type PriceMarketItem,
   type PriceTriggeredItem,
 } from '@/api/http'
+
+const favoritesStore = useFavoritesStore()
 
 const triggered = ref<PriceTriggeredItem[]>([])
 const marketItems = ref<PriceMarketItem[]>([])
@@ -49,6 +52,9 @@ const filteredItems = computed<PriceMarketItem[]>(() => {
     : marketItems.value
 
   return [...base].sort((a, b) => {
+    const aFav = favoritesStore.isFavorite(a.symbol) ? 1 : 0
+    const bFav = favoritesStore.isFavorite(b.symbol) ? 1 : 0
+    if (aFav !== bFav) return bFav - aFav
     const aHas = typeof a.change_pct === 'number' && Number.isFinite(a.change_pct)
     const bHas = typeof b.change_pct === 'number' && Number.isFinite(b.change_pct)
     if (aHas && !bHas) return -1
@@ -276,9 +282,22 @@ onUnmounted(() => {
           v-for="item in visibleItems"
           :key="item.symbol"
           class="price-row"
+          :class="{ 'is-favorite': favoritesStore.isFavorite(item.symbol) }"
           @click="openDrawer(item.symbol)"
         >
-          <span class="mono-bold">{{ item.symbol }}</span>
+          <span class="symbol-with-star">
+            <button
+              type="button"
+              class="star-btn"
+              :class="{ active: favoritesStore.isFavorite(item.symbol) }"
+              :title="favoritesStore.isFavorite(item.symbol) ? '取消置顶收藏' : '星标置顶（资费监控与价格异动同步）'"
+              :aria-label="favoritesStore.isFavorite(item.symbol) ? `取消收藏 ${item.symbol}` : `收藏 ${item.symbol}`"
+              @click.stop="favoritesStore.toggle(item.symbol)"
+            >
+              {{ favoritesStore.isFavorite(item.symbol) ? '★' : '☆' }}
+            </button>
+            <span class="mono-bold">{{ item.symbol }}</span>
+          </span>
           <span class="num-cell align-right" :class="pctClass(item.change_pct)">
             {{ formatPct(item.change_pct) }}
           </span>
@@ -549,6 +568,51 @@ onUnmounted(() => {
 
 .price-row:hover {
   background: rgba(148, 163, 184, 0.12);
+}
+
+.price-row.is-favorite {
+  background: rgba(245, 158, 11, 0.09);
+}
+
+.price-row.is-favorite:hover {
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.symbol-with-star {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.65;
+  transition: color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
+}
+
+.star-btn:hover {
+  opacity: 1;
+  color: #f59e0b;
+  transform: scale(1.12);
+}
+
+.star-btn.active {
+  opacity: 1;
+  color: #f59e0b;
 }
 
 .sort-head-btn {

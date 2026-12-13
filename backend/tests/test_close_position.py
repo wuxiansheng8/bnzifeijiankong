@@ -631,3 +631,161 @@ async def test_open_orders_reports_partial_errors_when_binance_fails(temp_master
     assert items == []
     assert len(errors) == 2
     assert {e["source"] for e in errors} == {"standard", "algo"}
+
+
+@pytest.mark.asyncio
+async def test_local_timeout_recovers_via_client_oid_and_cancel_then_fail_warns(temp_master_key):
+    from app.security import AESCipher
+    from app.services import position_closer as pc_mod
+
+    cipher = AESCipher(temp_master_key)
+    k_enc, k_nonce = cipher.encrypt("k")
+    s_enc, s_nonce = cipher.encrypt("s")
+    account = {
+        "id": "acc-t",
+        "label": "琦",
+        "api_key_enc": k_enc,
+        "api_key_nonce": k_nonce,
+        "api_secret_enc": s_enc,
+        "api_secret_nonce": s_nonce,
+    }
+
+    fake_client = AsyncMock()
+    fake_client.align_clock = AsyncMock()
+    fake_client.get_position_risk = AsyncMock(
+        return_value=[{"symbol": "EDENUSDT", "positionSide": "BOTH", "positionAmt": "10"}]
+    )
+    fake_client.close = AsyncMock()
+
+    orig_key_path = pc_mod.config.MASTER_KEY_PATH
+    pc_mod.config.MASTER_KEY_PATH = temp_master_key
+    try:
+        # 1) Local httpx.ReadTimeout triggers origClientOrderId lookup -> recovers FILLED order
+        fake_client.place_order = AsyncMock(side_effect=httpx.ReadTimeout("local timeout"))
+        fake_client.get_order = AsyncMock(
+            return_value={"orderId": 301, "status": "FILLED", "executedQty": "10", "avgPrice": "0.12"}
+        )
+        with (
+            patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client),
+            patch.object(pc_mod, "_refresh_account_after_close", new=AsyncMock()),
+        ):
+            res = await close_position_market(account=account, symbol="EDENUSDT", cancel_open_orders=False)
+            assert res["success"] is True
+            assert res["executed_qty"] == 10.0
+            fake_client.get_order.assert_awaited_once()
+
+        # 2) Cancel open orders succeeds, then close fails -> error explicitly warns SL/TP were cancelled
+        fake_client.cancel_all_open_orders = AsyncMock(return_value={"code": 200})
+        fake_client.cancel_all_algo_open_orders = AsyncMock(return_value={"code": 200})
+        fake_client.place_order = AsyncMock(
+            side_effect=BinanceAPIError(400, -2015, "Invalid API-key")
+        )
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            with pytest.raises(BinanceAPIError) as exc_info:
+                await close_position_market(account=account, symbol="EDENUSDT", cancel_open_orders=True)
+            assert "止盈/止损" in exc_info.value.msg and "撤销" in exc_info.value.msg
+
+        # 3) Partial cancel (standard ok, algo unconfirmed) + close fails -> still warns!
+        fake_client.cancel_all_open_orders = AsyncMock(return_value={"code": 200})
+        fake_client.cancel_all_algo_open_orders = AsyncMock(side_effect=BinanceAPIError(400, -2011, "Unknown"))
+        fake_client.get_open_algo_orders = AsyncMock(return_value=[{"algoId": 99}])
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            with pytest.raises(BinanceAPIError) as exc_partial:
+                await close_position_market(account=account, symbol="EDENUSDT", cancel_open_orders=True)
+            assert "止盈/止损" in exc_partial.value.msg and "撤销" in exc_partial.value.msg
+
+        # 4) Cancel succeeds + close returns terminal EXPIRED (0 filled) -> LookupError still warns!
+        fake_client.cancel_all_algo_open_orders = AsyncMock(return_value={"code": 200})
+        fake_client.place_order = AsyncMock(
+            return_value={"orderId": 302, "status": "EXPIRED", "executedQty": "0", "avgPrice": "0"}
+        )
+        with patch.object(pc_mod, "BinanceRESTClient", return_value=fake_client):
+            with pytest.raises(LookupError) as exc_expired:
+                await close_position_market(account=account, symbol="EDENUSDT", cancel_open_orders=True)
+            assert "止盈/止损" in str(exc_expired.value) and "撤销" in str(exc_expired.value)
+    finally:
+        pc_mod.config.MASTER_KEY_PATH = orig_key_path
+
+
+@pytest.mark.asyncio
+async def test_last_position_closed_trade_sync_failure_retries_on_empty_positions(temp_master_key):
+    from app.security import AESCipher
+    from app.services import accounts as acc_mod
+
+    cipher = AESCipher(temp_master_key)
+    k_enc, k_nonce = cipher.encrypt("k")
+    s_enc, s_nonce = cipher.encrypt("s")
+    account = {
+        "id": "acc-retry",
+        "label": "琦",
+        "api_key_enc": k_enc,
+        "api_key_nonce": k_nonce,
+        "api_secret_enc": s_enc,
+        "api_secret_nonce": s_nonce,
+    }
+
+    orig_key_path = acc_mod.config.MASTER_KEY_PATH
+    acc_mod.config.MASTER_KEY_PATH = temp_master_key
+    try:
+        svc = acc_mod.AccountsSyncService()
+        svc.prev_positions["acc-retry"] = {("ICNTUSDT", "BOTH"): -780.0}
+
+        fake_client = AsyncMock()
+        fake_client.get_position_risk = AsyncMock(return_value=[])
+        fake_client.get_account = AsyncMock(
+            return_value={
+                "totalMarginBalance": "43.97",
+                "availableBalance": "43.97",
+                "totalUnrealizedProfit": "0",
+            }
+        )
+        fake_client.get_user_trades = AsyncMock(
+            side_effect=[
+                RuntimeError("temporary trade fetch error"),
+                [{"id": 1, "symbol": "ICNTUSDT", "side": "BUY", "price": "0.32", "qty": "780", "realizedPnl": "5", "time": 1700000000000}],
+            ]
+        )
+        fake_client.close = AsyncMock()
+
+        with (
+            patch.object(acc_mod, "BinanceRESTClient", return_value=fake_client),
+            patch.object(acc_mod, "execute_write", new=AsyncMock()),
+        ):
+            # Cycle 1: position dropped to 0, trade sync fails -> queued in pending_trade_retry
+            ok1 = await svc.sync_account(account)
+            assert ok1 is True
+            assert svc.pending_trade_retry.get("acc-retry") == {"ICNTUSDT"}
+
+            # Cycle 2: positions still empty -> must retry ICNTUSDT and clear pending_trade_retry
+            ok2 = await svc.sync_account(account)
+            assert ok2 is True
+            assert "acc-retry" not in svc.pending_trade_retry
+            assert fake_client.get_user_trades.await_count == 2
+    finally:
+        acc_mod.config.MASTER_KEY_PATH = orig_key_path
+
+
+@pytest.mark.asyncio
+async def test_broadcaster_slow_client_gets_disconnect_sentinel():
+    import asyncio
+    from app.services.broadcaster import Broadcaster
+
+    b = Broadcaster()
+    q = asyncio.Queue()
+    for i in range(100):
+        q.put_nowait(f"msg-{i}")
+    await b.register(q)
+    await b.broadcast("rates", [{"symbol": "BTCUSDT"}])
+
+    b.running = True
+    worker = asyncio.create_task(b._broadcast_worker())
+    await asyncio.sleep(1.15)
+    b.running = False
+    worker.cancel()
+    try:
+        await worker
+    except asyncio.CancelledError:
+        pass
+
+    assert q not in b.connections
+    assert q.get_nowait() is None

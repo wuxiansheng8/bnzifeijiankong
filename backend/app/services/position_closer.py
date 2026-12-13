@@ -21,6 +21,7 @@ import json
 import secrets
 import time
 from typing import Dict, List, Optional, Tuple
+import httpx
 from loguru import logger
 
 from app.config import load_settings
@@ -319,14 +320,15 @@ async def _place_order_with_unknown_recovery(
 ) -> dict:
     """
     Submit POST /fapi/v1/order. If Binance returns an unknown-outcome error
-    (503 Unknown error / -1006 / -1007), probe GET /fapi/v1/order by origClientOrderId
-    (Weight 1) to verify real status instead of falsely treating it as rejected.
+    (503 Unknown error / -1006 / -1007) OR local httpx.TimeoutException occurs,
+    probe GET /fapi/v1/order by origClientOrderId (Weight 1) to verify real status
+    instead of falsely treating it as rejected.
     """
     client_oid = params.get("newClientOrderId")
     try:
         return await client.place_order(params)
-    except BinanceAPIError as err:
-        if not err.is_unknown_outcome:
+    except (BinanceAPIError, httpx.TimeoutException) as err:
+        if isinstance(err, BinanceAPIError) and not err.is_unknown_outcome:
             raise
         if client_oid:
             try:
@@ -343,17 +345,18 @@ async def _place_order_with_unknown_recovery(
                     f"(origClientOrderId={client_oid}): {verify_err}"
                 )
         raise UnknownExecutionError(
-            f"币安返回执行结果未知（{err}），订单可能已成交或已挂出，请立即刷新页面或到币安 App 确认"
+            f"平仓请求超时或执行结果未知（{err}），订单可能已成交或已挂出，请立即刷新页面或到币安 App 确认"
         ) from err
 
 
-async def _cancel_symbol_orders_best_effort(
+async def _cancel_symbol_orders_detailed(
     client: BinanceRESTClient, account_label: str, symbol: str
-) -> Tuple[bool, Optional[str]]:
+) -> Tuple[bool, bool, Optional[str]]:
     """
     Cancel both standard open orders (/fapi/v1/allOpenOrders) and conditional/algo open orders
     (/fapi/v1/algoOpenOrders). Never raises so cancelling failure never blocks closing a position.
     Verifies remaining algo orders on error instead of blindly treating -2011/404 as success.
+    Returns (all_ok, any_cancelled, warning_message).
     """
     warnings: List[str] = []
     std_ok = False
@@ -387,7 +390,15 @@ async def _cancel_symbol_orders_best_effort(
             logger.warning(f"cancel_all_algo_open_orders unconfirmed: account={account_label} symbol={symbol} err={e}")
 
     warn_msg = "；".join(warnings) if warnings else None
-    return (std_ok and algo_ok), warn_msg
+    return (std_ok and algo_ok), (std_ok or algo_ok), warn_msg
+
+
+async def _cancel_symbol_orders_best_effort(
+    client: BinanceRESTClient, account_label: str, symbol: str
+) -> Tuple[bool, Optional[str]]:
+    """Backward-compatible wrapper returning (all_ok, warning_message)."""
+    all_ok, _any_cancelled, warn_msg = await _cancel_symbol_orders_detailed(client, account_label, symbol)
+    return all_ok, warn_msg
 
 
 async def _refresh_account_after_close(client: BinanceRESTClient, account: dict, symbol: str) -> None:
@@ -431,6 +442,8 @@ async def _refresh_account_after_close(client: BinanceRESTClient, account: dict,
             accounts_payload.append({
                 "id": aid,
                 "label": acc["label"],
+                "last_sync_at": acc.get("last_sync_at"),
+                "last_error": acc.get("last_error"),
                 "can_trade": account_can_trade(acc.get("permissions")),
                 "total_margin_balance": bal.get("total_margin_balance", 0),
                 "available_balance": bal.get("available_balance", 0),
@@ -510,9 +523,10 @@ async def close_position_market(
 
             # 2. Cancel open orders BEFORE closing (eliminates window where resting orders flip position)
             cancelled_orders = False
+            any_cancelled_orders = False
             cancel_warning: Optional[str] = None
             if cancel_open_orders:
-                cancelled_orders, cancel_warning = await _cancel_symbol_orders_best_effort(
+                cancelled_orders, any_cancelled_orders, cancel_warning = await _cancel_symbol_orders_detailed(
                     client, account["label"], sym
                 )
 
@@ -521,34 +535,53 @@ async def close_position_market(
             partial_error: Optional[str] = None
             params = build_market_close_order_params(sym, live_pside, raw_amt_str)
             try:
-                res = await _place_order_with_unknown_recovery(client, sym, params)
-                order_results.append(res)
-            except BinanceAPIError as api_err:
-                if api_err.code == -4005:
-                    ex_info = await client.get_exchange_info()
-                    max_qty, step_size, min_qty = _extract_market_lot_limits(ex_info, sym)
-                    if not max_qty:
-                        raise
-                    chunks = split_quantity_by_max_qty(total_qty, max_qty, step_size, min_qty)
-                    for idx, chunk_qty in enumerate(chunks):
-                        chunk_params = build_market_close_order_params(
-                            sym, live_pside, raw_amt_str, quantity_override=chunk_qty
-                        )
-                        try:
-                            order_results.append(
-                                await _place_order_with_unknown_recovery(client, sym, chunk_params)
-                            )
-                        except Exception as chunk_err:
-                            if order_results:
-                                partial_error = f"拆单第 {idx + 1}/{len(chunks)} 笔失败（{chunk_err}），其余已成交，请检查剩余持仓"
-                                logger.warning(
-                                    f"Partial market close: account={account['label']} symbol={sym} "
-                                    f"filled_chunks={len(order_results)}/{len(chunks)} err={chunk_err}"
-                                )
-                                break
+                try:
+                    res = await _place_order_with_unknown_recovery(client, sym, params)
+                    order_results.append(res)
+                except BinanceAPIError as api_err:
+                    if api_err.code == -4005:
+                        ex_info = await client.get_exchange_info()
+                        max_qty, step_size, min_qty = _extract_market_lot_limits(ex_info, sym)
+                        if not max_qty:
                             raise
-                else:
-                    raise
+                        chunks = split_quantity_by_max_qty(total_qty, max_qty, step_size, min_qty)
+                        for idx, chunk_qty in enumerate(chunks):
+                            chunk_params = build_market_close_order_params(
+                                sym, live_pside, raw_amt_str, quantity_override=chunk_qty
+                            )
+                            try:
+                                order_results.append(
+                                    await _place_order_with_unknown_recovery(client, sym, chunk_params)
+                                )
+                            except Exception as chunk_err:
+                                if order_results:
+                                    partial_error = (
+                                        f"拆单第 {idx + 1}/{len(chunks)} 笔失败（{chunk_err}），"
+                                        f"前 {len(order_results)} 笔已提交，后续 {len(chunks) - idx - 1} 笔未提交，请检查剩余持仓"
+                                    )
+                                    logger.warning(
+                                        f"Partial market close: account={account['label']} symbol={sym} "
+                                        f"filled_chunks={len(order_results)}/{len(chunks)} err={chunk_err}"
+                                    )
+                                    break
+                                raise
+                    else:
+                        raise
+            except UnknownExecutionError as uerr:
+                if any_cancelled_orders:
+                    raise UnknownExecutionError(
+                        f"{uerr}；⚠️ 注意：该交易对原有挂单（含止盈/止损）可能已被撤销，请立即核实并补挂保护单"
+                    ) from uerr
+                raise
+            except BinanceAPIError as berr:
+                if any_cancelled_orders:
+                    raise BinanceAPIError(
+                        berr.status_code,
+                        berr.code,
+                        f"{berr.msg}（⚠️ 注意：该交易对原有挂单含止盈/止损可能已被撤销，请立即核实并补挂保护单）",
+                        url=berr.url,
+                    ) from berr
+                raise
 
             # Aggregate executed quantity, weighted avg price, and verify actual order statuses
             exec_qty_total = Decimal("0")
@@ -567,14 +600,19 @@ async def close_position_market(
                 quote_total += eq * ap
 
             # Never fabricate executed_qty from total_qty: check real status & executedQty
+            cancel_note = (
+                "；⚠️ 注意：该交易对原有挂单（含止盈/止损）可能已被撤销，请立即核实并补挂保护单"
+                if any_cancelled_orders
+                else ""
+            )
             if any(st in ("NEW", "PENDING_NEW") for st in statuses) and exec_qty_total < total_qty:
                 raise UnknownExecutionError(
-                    f"{sym} 平仓订单已提交但尚未确认成交（状态 {'/'.join(statuses)}，已成交 {format_decimal_plain(exec_qty_total)}/{format_decimal_plain(total_qty)}），请立即刷新或到币安 App 核实"
+                    f"{sym} 平仓订单已提交但尚未确认成交（状态 {'/'.join(statuses)}，已成交 {format_decimal_plain(exec_qty_total)}/{format_decimal_plain(total_qty)}），请立即刷新或到币安 App 核实{cancel_note}"
                 )
 
             if exec_qty_total <= 0:
                 status_label = "/".join(statuses) or "UNKNOWN"
-                raise LookupError(f"{sym} 平仓单未成交（币安状态：{status_label}），请检查持仓后重试")
+                raise LookupError(f"{sym} 平仓单未成交（币安状态：{status_label}），请检查持仓后重试{cancel_note}")
 
             if exec_qty_total < total_qty and not partial_error:
                 status_label = "/".join(statuses) or "PARTIAL"

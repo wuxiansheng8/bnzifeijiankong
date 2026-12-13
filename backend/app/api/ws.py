@@ -67,6 +67,9 @@ async def websocket_endpoint(websocket: WebSocket):
             while True:
                 try:
                     message = await message_queue.get()
+                    if message is None:
+                        logger.warning("WS client dropped by broadcaster (slow consumer), closing")
+                        break
                     await websocket.send_text(message)
                 except:
                     break

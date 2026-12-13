@@ -36,6 +36,7 @@ class AccountsSyncService:
         self.last_trade_sync: Dict[str, int] = {}  # account_id -> last_sync_ts
         self.prev_positions: Dict[str, Dict[str, float]] = {}  # account_id -> {symbol: position_amt}
         self.changed_symbols: Dict[str, Set[str]] = {}  # account_id -> set of changed symbols
+        self.pending_trade_retry: Dict[str, Set[str]] = {}  # account_id -> symbols whose trade sync failed
     
     async def sync_account(self, account: dict):
         """Sync single account positions and balance"""
@@ -82,17 +83,34 @@ class AccountsSyncService:
             
             self.prev_positions[account_id] = current_positions
             
-            # Event-driven trades sync: only pull changed symbols
+            # Event-driven trades sync: pull changed symbols + any previously failed retries
+            retry_symbols = self.pending_trade_retry.get(account_id, set())
             if changed_symbols:
                 self.changed_symbols[account_id] = changed_symbols
-                await self.sync_trades(client, account_id, list(changed_symbols))
-                self.last_trade_sync[account_id] = now
+                to_sync = list(changed_symbols | retry_symbols)
+                failed = await self.sync_trades(client, account_id, to_sync)
+                if failed:
+                    self.pending_trade_retry[account_id] = failed
+                else:
+                    self.pending_trade_retry.pop(account_id, None)
+                    self.last_trade_sync[account_id] = now
+            elif retry_symbols:
+                # Retry failed trade syncs even if the last position has already been closed (positions == [])
+                failed = await self.sync_trades(client, account_id, list(retry_symbols))
+                if failed:
+                    self.pending_trade_retry[account_id] = failed
+                else:
+                    self.pending_trade_retry.pop(account_id, None)
+                    self.last_trade_sync[account_id] = now
             # Periodic补刷: every 60s, pull up to 3 most recent changed symbols
             elif now - self.last_trade_sync.get(account_id, 0) > 60000:
                 recent_symbols = list(self.changed_symbols.get(account_id, set()))[:3]
                 if recent_symbols and positions:
-                    await self.sync_trades(client, account_id, recent_symbols)
-                    self.last_trade_sync[account_id] = now
+                    failed = await self.sync_trades(client, account_id, recent_symbols)
+                    if failed:
+                        self.pending_trade_retry[account_id] = failed
+                    else:
+                        self.last_trade_sync[account_id] = now
             
             logger.debug(f"Account synced: {account['label']} ({len(positions)} positions)")
             
@@ -106,15 +124,18 @@ class AccountsSyncService:
             if client is not None:
                 await client.close()
     
-    async def sync_trades(self, client: BinanceRESTClient, account_id: str, symbols: list):
+    async def sync_trades(self, client: BinanceRESTClient, account_id: str, symbols: list) -> Set[str]:
         """
         Sync user trades for specific symbols only (event-driven).
         Args:
             symbols: list of symbol strings to sync
+        Returns:
+            Set of symbols that failed to sync and should be retried on a subsequent cycle.
         """
+        failed_symbols: Set[str] = set()
         try:
             if not symbols:
-                return
+                return failed_symbols
             
             # 7 days ago
             start_time = int(time.time() * 1000) - (7 * 86400 * 1000)
@@ -130,6 +151,7 @@ class AccountsSyncService:
                     trades = parse_user_trades(trades_data)
                     all_trades.extend(trades)
                 except Exception as e:
+                    failed_symbols.add(symbol)
                     logger.warning(f"Failed to fetch trades for {symbol}: {e}")
             
             if all_trades:
@@ -137,7 +159,9 @@ class AccountsSyncService:
                 logger.debug(f"Synced {len(all_trades)} trades for {len(symbols)} symbols")
         
         except Exception as e:
+            failed_symbols.update(symbols)
             logger.error(f"Trade sync error: {e}")
+        return failed_symbols
     
     def _get_sync_interval(self) -> int:
         """Read latest sync_interval_sec from settings (hot-reloadable)"""
@@ -173,40 +197,42 @@ class AccountsSyncService:
                 # Collect successful syncs for broadcast
                 success_count = sum(1 for r in results if r is True)
                 
-                if success_count > 0:
-                    # Broadcast position update to frontend
-                    with get_read_conn(config.DB_PATH) as conn:
-                        positions = PositionsRepository.get_all_positions(conn)
-                        balances = AccountBalanceRepository.get_all_balances(conn)
+                # Re-read latest account sync timestamps & errors so failed accounts are visible in UI
+                with get_read_conn(config.DB_PATH) as conn:
+                    fresh_accounts = AccountsRepository.get_enabled(conn)
+                    positions = PositionsRepository.get_all_positions(conn)
+                    balances = AccountBalanceRepository.get_all_balances(conn)
+                
+                # Group by account
+                positions_by_account = {}
+                for pos in positions:
+                    acc_id = pos["account_id"]
+                    if acc_id not in positions_by_account:
+                        positions_by_account[acc_id] = []
+                    positions_by_account[acc_id].append(pos)
+                
+                # Build broadcast data
+                accounts_data = []
+                for acc in fresh_accounts:
+                    acc_id = acc["id"]
+                    balance = next((b for b in balances if b["account_id"] == acc_id), {})
                     
-                    # Group by account
-                    positions_by_account = {}
-                    for pos in positions:
-                        acc_id = pos["account_id"]
-                        if acc_id not in positions_by_account:
-                            positions_by_account[acc_id] = []
-                        positions_by_account[acc_id].append(pos)
-                    
-                    # Build broadcast data
-                    accounts_data = []
-                    for acc in accounts:
-                        acc_id = acc["id"]
-                        balance = next((b for b in balances if b["account_id"] == acc_id), {})
-                        
-                        accounts_data.append({
-                            "id": acc_id,
-                            "label": acc["label"],
-                            "can_trade": account_can_trade(acc.get("permissions")),
-                            "total_margin_balance": balance.get("total_margin_balance", 0),
-                            "available_balance": balance.get("available_balance", 0),
-                            "total_unrealized_profit": balance.get("total_unrealized_profit", 0),
-                            "positions": positions_by_account.get(acc_id, [])
-                        })
-                    
-                    await broadcaster.broadcast("positions", {
-                        "updated_at": int(time.time() * 1000),
-                        "accounts": accounts_data
+                    accounts_data.append({
+                        "id": acc_id,
+                        "label": acc["label"],
+                        "last_sync_at": acc.get("last_sync_at"),
+                        "last_error": acc.get("last_error"),
+                        "can_trade": account_can_trade(acc.get("permissions")),
+                        "total_margin_balance": balance.get("total_margin_balance", 0),
+                        "available_balance": balance.get("available_balance", 0),
+                        "total_unrealized_profit": balance.get("total_unrealized_profit", 0),
+                        "positions": positions_by_account.get(acc_id, [])
                     })
+                
+                await broadcaster.broadcast("positions", {
+                    "updated_at": int(time.time() * 1000),
+                    "accounts": accounts_data
+                })
                 
                 await asyncio.sleep(sync_interval)
             

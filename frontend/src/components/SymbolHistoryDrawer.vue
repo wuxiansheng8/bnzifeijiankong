@@ -56,6 +56,7 @@ let rateChart: EChartsType | null = null
 let priceChart: EChartsType | null = null
 let futuresFlowChart: EChartsType | null = null
 let spotFlowChart: EChartsType | null = null
+let connectedGroupId: string | null = null
 let loadSeq = 0
 
 const hasPricePoints = computed<boolean>(() =>
@@ -135,6 +136,11 @@ function buildSharedTimeXAxis(
     type: 'time',
     min: minTs,
     max: maxTs,
+    axisPointer: {
+      show: true,
+      snap: true,
+      lineStyle: { type: 'dashed' },
+    },
     axisLabel: {
       color: textColor,
       fontSize: 11,
@@ -207,7 +213,7 @@ function buildNetFlowOption(
         ].join('')
       },
     },
-    grid: { left: 68, right: 20, top: 12, bottom: 24 },
+    grid: { left: 68, right: 34, top: 12, bottom: 24 },
     xAxis: buildSharedTimeXAxis(minTs, maxTs, textColor, splitLineColor),
     yAxis: {
       type: 'value',
@@ -263,7 +269,7 @@ function buildLineChartOptions(
         return `<div style="font-weight:600;margin-bottom:3px">${formatTimeLabel(first.value[0])}</div><div>资金费率：<b>${first.value[1].toFixed(4)}%</b></div>`
       },
     },
-    grid: { left: 68, right: 20, top: 12, bottom: 24 },
+    grid: { left: 68, right: 34, top: 12, bottom: 24 },
     xAxis: buildSharedTimeXAxis(minTs, maxTs, textColor, splitLineColor),
     yAxis: {
       type: 'value',
@@ -311,7 +317,7 @@ function buildLineChartOptions(
         return `<div style="font-weight:600;margin-bottom:3px">${formatTimeLabel(first.value[0])}</div><div>标记价格：<b>${pStr} USDT</b></div>`
       },
     },
-    grid: { left: 68, right: 20, top: 12, bottom: 24 },
+    grid: { left: 68, right: 34, top: 12, bottom: 24 },
     xAxis: buildSharedTimeXAxis(minTs, maxTs, textColor, splitLineColor),
     yAxis: {
       type: 'value',
@@ -355,6 +361,86 @@ function initOrReuseChart(existing: EChartsType | null, el: HTMLDivElement): ECh
   return echarts.init(el)
 }
 
+/** Binary search for the index in a sorted ms-timestamp array closest to targetTs. */
+function findNearestIndex(tsList: number[], targetTs: number): number {
+  const n = tsList.length
+  if (n === 0) return -1
+  let lo = 0
+  let hi = n - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (tsList[mid] < targetTs) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if (lo > 0 && Math.abs(tsList[lo - 1] - targetTs) <= Math.abs(tsList[lo] - targetTs)) {
+    return lo - 1
+  }
+  return lo
+}
+
+function bindCrossChartTipSync(): void {
+  const lineCharts = [rateChart, priceChart].filter((c): c is EChartsType => c !== null)
+  const flowEntries: Array<{ chart: EChartsType; tsList: number[] }> = []
+  if (futuresFlowChart && futuresFlow.value?.items.length) {
+    flowEntries.push({
+      chart: futuresFlowChart,
+      tsList: futuresFlow.value.items.map((it) => toMs(it.ts)),
+    })
+  }
+  if (spotFlowChart && spotFlow.value?.items.length) {
+    flowEntries.push({
+      chart: spotFlowChart,
+      tsList: spotFlow.value.items.map((it) => toMs(it.ts)),
+    })
+  }
+  if (lineCharts.length === 0 || flowEntries.length === 0) return
+
+  let syncing = false
+  for (const src of lineCharts) {
+    src.off('updateAxisPointer')
+    src.off('globalout')
+
+    src.on('updateAxisPointer', (evt: unknown) => {
+      if (syncing) return
+      const payload = evt as { axesInfo?: Array<{ axisDim?: string; value?: number }> }
+      const xInfo = payload.axesInfo?.find((a) => a.axisDim === 'x')
+      const ts = typeof xInfo?.value === 'number' ? xInfo.value : null
+      if (ts === null) return
+
+      syncing = true
+      try {
+        for (const target of flowEntries) {
+          const idx = findNearestIndex(target.tsList, ts)
+          if (idx >= 0) {
+            target.chart.dispatchAction({
+              type: 'showTip',
+              seriesIndex: 0,
+              dataIndex: idx,
+            })
+          }
+        }
+      } finally {
+        syncing = false
+      }
+    })
+
+    src.on('globalout', () => {
+      if (syncing) return
+      syncing = true
+      try {
+        for (const target of flowEntries) {
+          target.chart.dispatchAction({ type: 'hideTip' })
+        }
+      } finally {
+        syncing = false
+      }
+    })
+  }
+}
+
 function renderCharts(): void {
   const { minTs, maxTs } = computeUnifiedTimeRange()
   const { rateOption, priceOption } = buildLineChartOptions(minTs, maxTs)
@@ -395,15 +481,24 @@ function renderCharts(): void {
   }
 
   // Connect ALL active charts together so crosshair & dataZoom stay 100% synchronized
+  if (connectedGroupId) {
+    echarts.disconnect(connectedGroupId)
+    connectedGroupId = null
+  }
   const activeCharts = [rateChart, priceChart, futuresFlowChart, spotFlowChart].filter(
     (c): c is EChartsType => c !== null,
   )
   if (activeCharts.length >= 2) {
-    echarts.connect(activeCharts)
+    connectedGroupId = echarts.connect(activeCharts)
   }
+  bindCrossChartTipSync()
 }
 
 function disposeCharts(): void {
+  if (connectedGroupId) {
+    echarts.disconnect(connectedGroupId)
+    connectedGroupId = null
+  }
   rateChart?.dispose()
   rateChart = null
   priceChart?.dispose()
@@ -552,6 +647,7 @@ onUnmounted(() => {
             <span class="chart-meta">每 2 分钟快照</span>
           </div>
           <div v-if="hasPricePoints" ref="priceChartEl" class="chart-canvas" />
+          <div v-else-if="loading" class="chart-canvas" />
           <div v-else class="price-empty-tip">
             暂无历史价格记录（每 2 分钟自动采集标记价格并绘制曲线）
           </div>
@@ -576,6 +672,7 @@ onUnmounted(() => {
             </div>
           </div>
           <div v-if="hasFuturesFlow" ref="futuresFlowChartEl" class="chart-canvas" />
+          <div v-else-if="loading" class="chart-canvas" />
           <div v-else class="price-empty-tip">
             {{ futuresFlow?.error || futuresFlow?.reason || '暂无合约主动买卖数据' }}
           </div>
@@ -600,6 +697,7 @@ onUnmounted(() => {
             </div>
           </div>
           <div v-if="hasSpotFlow" ref="spotFlowChartEl" class="chart-canvas" />
+          <div v-else-if="loading" class="chart-canvas" />
           <div v-else class="price-empty-tip">
             {{ spotFlow?.reason || spotFlow?.error || '币安现货无此交易对或暂无数据' }}
           </div>

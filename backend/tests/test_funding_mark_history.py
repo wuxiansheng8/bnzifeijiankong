@@ -129,3 +129,11 @@ async def test_taker_flow_parses_buy_sell_net_and_handles_missing_spot():
     assert res2["spot"]["available"] is False
     assert "reason" not in res2["spot"]
     assert "现货数据拉取失败" in res2["spot"]["error"]
+
+    # Empty klines -> available=False; hours=720 -> interval="1h" (720 candles, no truncation)
+    assert funding_api.parse_taker_flow_klines([])["available"] is False
+    fake_client.get_spot_klines = AsyncMock(return_value=raw_klines)
+    funding_api._flow_cache.clear()
+    with patch.object(funding_api, "BinanceRESTClient", return_value=fake_client):
+        res3 = await funding_api.get_taker_flow(symbol="BTCUSDT", hours=720, username="admin")
+    assert res3["interval"] == "1h"

@@ -88,8 +88,18 @@ class Broadcaster:
                                 logger.warning(f"WS send failed: {e}")
                                 dead_connections.add(conn_queue)
                     
-                    # Clean up dead connections
+                    # Clean up dead connections and notify their WS handlers to close
                     self.connections -= dead_connections
+                    for dead_q in dead_connections:
+                        try:
+                            while not dead_q.empty():
+                                dead_q.get_nowait()
+                        except Exception:
+                            pass
+                        try:
+                            dead_q.put_nowait(None)
+                        except Exception:
+                            pass
             
             except Exception as e:
                 logger.error(f"Broadcast worker error: {e}")

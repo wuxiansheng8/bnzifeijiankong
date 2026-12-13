@@ -26,7 +26,11 @@ export const usePositionsStore = defineStore('positions', () => {
 
   async function fetchPositions(): Promise<void> {
     const res = await api.positions()
-    updatedAt.value = res.updated_at ?? 0
+    const incomingTs = res.updated_at ?? 0
+    if (updatedAt.value > 0 && incomingTs > 0 && incomingTs < updatedAt.value) {
+      return
+    }
+    updatedAt.value = incomingTs
     accounts.value = res.accounts ?? []
   }
 

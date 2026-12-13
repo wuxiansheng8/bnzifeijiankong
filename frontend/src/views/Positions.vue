@@ -58,11 +58,24 @@
           :value="acc.id"
         >
           <span class="account-option">
-            <span class="status-dot" aria-hidden="true" />
+            <span
+              class="status-dot"
+              :class="{ 'status-dot--err': Boolean(acc.last_error) || isAccountStale(acc.last_sync_at) }"
+              aria-hidden="true"
+            />
             <span>{{ acc.label }}</span>
           </span>
         </n-radio-button>
       </n-radio-group>
+
+      <n-alert
+        v-if="visibleAccountWarnings.length > 0"
+        type="error"
+        :bordered="false"
+        class="account-sync-alert"
+      >
+        <div v-for="w in visibleAccountWarnings" :key="w">{{ w }}</div>
+      </n-alert>
     </GlassCard>
 
     <!-- 当前持仓表 -->
@@ -100,7 +113,16 @@
               :key="`${row.accountId}-${row.position.symbol}-${row.position.position_side}`"
             >
               <td>{{ row.accountLabel }}</td>
-              <td class="symbol-cell">{{ row.position.symbol }}</td>
+              <td class="symbol-cell">
+                <button
+                  type="button"
+                  class="symbol-link"
+                  title="点击查看资金费率、标记价与主动买卖详情"
+                  @click="openSymbolHistory(row.position.symbol)"
+                >
+                  {{ row.position.symbol }}
+                </button>
+              </td>
               <td>
                 <span
                   class="side-tag"
@@ -211,7 +233,16 @@
               :key="orderKey(ord)"
             >
               <td>{{ ord.account_label }}</td>
-              <td class="symbol-cell">{{ ord.symbol }}</td>
+              <td class="symbol-cell">
+                <button
+                  type="button"
+                  class="symbol-link"
+                  title="点击查看资金费率、标记价与主动买卖详情"
+                  @click="openSymbolHistory(ord.symbol)"
+                >
+                  {{ ord.symbol }}
+                </button>
+              </td>
               <td>{{ orderTypeLabel(ord.order_type) }}</td>
               <td>
                 <span
@@ -514,7 +545,16 @@
             >
               <td class="tabular">{{ formatTime(trade.trade_time) }}</td>
               <td>{{ resolveTradeAccountLabel(trade) }}</td>
-              <td class="symbol-cell">{{ trade.symbol }}</td>
+              <td class="symbol-cell">
+                <button
+                  type="button"
+                  class="symbol-link"
+                  title="点击查看资金费率、标记价与主动买卖详情"
+                  @click="openSymbolHistory(trade.symbol)"
+                >
+                  {{ trade.symbol }}
+                </button>
+              </td>
               <td>
                 <span
                   class="side-tag"
@@ -536,6 +576,8 @@
         </table>
       </div>
     </GlassCard>
+
+    <SymbolHistoryDrawer v-model:show="historyOpen" :symbol="historySymbol" />
   </div>
 </template>
 
@@ -554,6 +596,7 @@ import {
 } from 'naive-ui'
 import GlassCard from '@/components/GlassCard.vue'
 import StatCard from '@/components/StatCard.vue'
+import SymbolHistoryDrawer from '@/components/SymbolHistoryDrawer.vue'
 import { api, type OpenOrderItem, type PositionItem, type TradeItem } from '@/api/http'
 import { usePositionsStore } from '@/stores/positions'
 
@@ -596,6 +639,17 @@ const cancelOpenOrders = ref<boolean>(true)
 const closingSubmitting = ref<boolean>(false)
 const closingKey = ref<string | null>(null)
 
+// 交易对详情弹窗状态
+const historyOpen = ref<boolean>(false)
+const historySymbol = ref<string>('')
+
+function openSymbolHistory(symbol: string): void {
+  const sym = (symbol || '').trim().toUpperCase()
+  if (!sym) return
+  historySymbol.value = sym
+  historyOpen.value = true
+}
+
 // 限价平仓弹窗状态
 const limitModalVisible = ref<boolean>(false)
 const limitTarget = ref<PositionTableRow | null>(null)
@@ -605,15 +659,41 @@ const limitSubmittingKey = ref<string | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let openOrdersTimer: ReturnType<typeof setInterval> | null = null
+let clockTimer: ReturnType<typeof setInterval> | null = null
+const nowTick = ref<number>(Date.now())
+
+function isAccountStale(ts: number | null | undefined): boolean {
+  if (!ts || ts <= 0) return false
+  const ms = ts < 1e12 ? ts * 1000 : ts
+  return nowTick.value - ms > 60_000
+}
 
 const syncText = computed<string>(() => {
-  const ts = positionsStore.updatedAt
+  let ts: number | null = positionsStore.updatedAt
+  if (selectedAccountId.value !== 'all') {
+    const acc = positionsStore.accounts.find((a) => a.id === selectedAccountId.value)
+    ts = acc?.last_sync_at ?? null
+  }
   if (!ts || ts <= 0) return '—'
   const ms = ts < 1e12 ? ts * 1000 : ts
   return new Date(ms).toLocaleString('zh-CN', {
     timeZone: 'Asia/Shanghai',
     hour12: false,
   })
+})
+
+const visibleAccountWarnings = computed<string[]>(() => {
+  const warnings: string[] = []
+  for (const acc of positionsStore.accounts) {
+    if (selectedAccountId.value !== 'all' && acc.id !== selectedAccountId.value) continue
+    if (acc.last_error) {
+      const lastOk = acc.last_sync_at ? formatTime(acc.last_sync_at) : '从未成功'
+      warnings.push(`账户「${acc.label}」同步异常（上次成功 ${lastOk}）：${acc.last_error}`)
+    } else if (isAccountStale(acc.last_sync_at)) {
+      warnings.push(`账户「${acc.label}」超过 1 分钟未更新（上次同步 ${formatTime(acc.last_sync_at ?? 0)}）`)
+    }
+  }
+  return warnings
 })
 
 const unrealizedTrend = computed<'up' | 'down' | 'flat'>(() => {
@@ -892,6 +972,8 @@ async function confirmClosePosition(): Promise<void> {
     await Promise.all([safeFetchPositions(), fetchTrades(), fetchOpenOrders()])
   } catch (err: unknown) {
     message.error(extractApiError(err, '市价平仓失败'))
+    // 平仓失败或结果未知时同步刷新持仓、成交与挂单表，让用户立即看到真实状态
+    void Promise.all([safeFetchPositions(), fetchTrades(), fetchOpenOrders()])
   } finally {
     closingSubmitting.value = false
     closingKey.value = null
@@ -1114,6 +1196,10 @@ onMounted(() => {
       void fetchOpenOrders()
     }
   }, 30000)
+  // 每 15 秒推进时钟，确保后端停推时「超过 1 分钟未同步」提示能按时变红
+  clockTimer = setInterval(() => {
+    nowTick.value = Date.now()
+  }, 15000)
 })
 
 onUnmounted(() => {
@@ -1124,6 +1210,10 @@ onUnmounted(() => {
   if (openOrdersTimer !== null) {
     clearInterval(openOrdersTimer)
     openOrdersTimer = null
+  }
+  if (clockTimer !== null) {
+    clearInterval(clockTimer)
+    clockTimer = null
   }
 })
 </script>
@@ -1183,6 +1273,16 @@ onUnmounted(() => {
   background: #16a34a;
   box-shadow: 0 0 6px rgba(22, 163, 74, 0.7);
   flex-shrink: 0;
+}
+
+.status-dot--err {
+  background: #ef4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.75);
+}
+
+.account-sync-alert {
+  margin-top: 10px;
+  font-size: 12px;
 }
 
 .count-badge {
@@ -1245,6 +1345,24 @@ onUnmounted(() => {
 
 .symbol-cell {
   font-weight: 600;
+}
+
+.symbol-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: color 0.15s ease;
+}
+
+.symbol-link:hover {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .side-tag {

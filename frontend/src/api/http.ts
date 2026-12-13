@@ -125,6 +125,7 @@ export interface AccountView {
   id: string;
   label: string;
   last_sync_at: number | null;
+  last_error?: string | null;
   can_trade?: boolean;
   total_margin_balance: number;
   available_balance: number;
