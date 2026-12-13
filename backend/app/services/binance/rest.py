@@ -154,6 +154,21 @@ class BinanceRESTClient:
     async def get_premium_index(self) -> list:
         """Get all premium index (funding rates)"""
         return await self.get("/fapi/v1/premiumIndex")
+
+    async def get_futures_klines(self, symbol: str, interval: str = "1h", limit: int = 48) -> list:
+        """Get USD-M Futures klines (public, Weight: 1 for limit < 100)."""
+        return await self.get(
+            "/fapi/v1/klines",
+            {"symbol": symbol.upper(), "interval": interval, "limit": limit},
+        )
+
+    async def get_spot_klines(self, symbol: str, interval: str = "1h", limit: int = 48) -> list:
+        """Get Spot klines (public, Weight: 2)."""
+        return await self.get(
+            "/api/v3/klines",
+            {"symbol": symbol.upper(), "interval": interval, "limit": limit},
+            sapi=True,
+        )
     
     async def get_position_risk(self, symbol: Optional[str] = None) -> list:
         """Get position risk (requires signature)"""

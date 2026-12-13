@@ -212,6 +212,35 @@ export interface FundingHistoryPoint {
   mark?: number | null;
 }
 
+export interface TakerFlowPoint {
+  ts: number;
+  buy: number;
+  sell: number;
+  net: number;
+}
+
+export interface TakerFlowSummary {
+  buy: number;
+  sell: number;
+  net: number;
+}
+
+export interface TakerFlowSection {
+  available: boolean;
+  reason?: string;
+  error?: string;
+  items: TakerFlowPoint[];
+  summary: TakerFlowSummary;
+}
+
+export interface TakerFlowResponse {
+  symbol: string;
+  hours: number;
+  interval: string;
+  futures: TakerFlowSection;
+  spot: TakerFlowSection;
+}
+
 export interface PriceAlertConfig {
   enabled: boolean;
   window_minutes: number;
@@ -314,10 +343,18 @@ export const api = {
 
   async fundingHistory(
     symbol: string,
-    hours: number,
+    hours = 48,
   ): Promise<{ symbol: string; items: FundingHistoryPoint[]; [key: string]: unknown }> {
     return http
       .get<{ symbol: string; items: FundingHistoryPoint[]; [key: string]: unknown }>('/funding/history', {
+        params: { symbol, hours },
+      })
+      .then((r) => r.data);
+  },
+
+  async takerFlow(symbol: string, hours = 48): Promise<TakerFlowResponse> {
+    return http
+      .get<TakerFlowResponse>('/funding/taker-flow', {
         params: { symbol, hours },
       })
       .then((r) => r.data);

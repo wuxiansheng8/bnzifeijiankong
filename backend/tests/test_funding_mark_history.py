@@ -79,3 +79,53 @@ async def test_funding_history_api_returns_mark_price(temp_db):
         funding_api.config.DB_PATH = original_db_path
         db_module.write_connection.close()
         db_module.write_connection = original_conn
+
+
+@pytest.mark.asyncio
+async def test_taker_flow_parses_buy_sell_net_and_handles_missing_spot():
+    from unittest.mock import AsyncMock, patch
+    from app.services.binance.rest import BinanceAPIError
+
+    # 2 candles: quoteVol=1000, buyVol=650 -> sell=350, net=+300; quoteVol=500, buyVol=100 -> sell=400, net=-300
+    raw_klines = [
+        [1700000000000, "1", "1", "1", "1", "100", 1700003599999, "1000.0", 50, "65", "650.0", "0"],
+        [1700003600000, "1", "1", "1", "1", "50", 1700007199999, "500.0", 25, "10", "100.0", "0"],
+    ]
+    parsed = funding_api.parse_taker_flow_klines(raw_klines)
+    assert parsed["available"] is True
+    assert parsed["items"][0]["buy"] == 650.0
+    assert parsed["items"][0]["sell"] == 350.0
+    assert parsed["items"][0]["net"] == 300.0
+    assert parsed["items"][1]["net"] == -300.0
+    assert parsed["summary"] == {"buy": 750.0, "sell": 750.0, "net": 0.0}
+
+    # Test API with Futures valid and Spot returning -1121 (no spot pair)
+    fake_client = AsyncMock()
+    fake_client.get_futures_klines = AsyncMock(return_value=raw_klines)
+    fake_client.get_spot_klines = AsyncMock(
+        side_effect=BinanceAPIError(400, -1121, "Invalid symbol.")
+    )
+    fake_client.close = AsyncMock()
+
+    funding_api._flow_cache.clear()
+    with patch.object(funding_api, "BinanceRESTClient", return_value=fake_client):
+        res = await funding_api.get_taker_flow(symbol="SKYAIUSDT", hours=48, username="admin")
+
+    assert res["interval"] == "5m"
+    assert res["futures"]["available"] is True
+    assert len(res["futures"]["items"]) == 2
+    assert res["spot"]["available"] is False
+    assert "无此交易对" in res["spot"]["reason"]
+
+    # Other 400 errors (e.g. -1100 invalid parameter) must NOT be mislabeled as "no spot pair"
+    fake_client.get_spot_klines = AsyncMock(
+        side_effect=BinanceAPIError(400, -1100, "Illegal characters")
+    )
+    funding_api._flow_cache.clear()
+    with patch.object(funding_api, "BinanceRESTClient", return_value=fake_client):
+        res2 = await funding_api.get_taker_flow(symbol="BTCUSDT", hours=168, username="admin")
+
+    assert res2["interval"] == "15m"
+    assert res2["spot"]["available"] is False
+    assert "reason" not in res2["spot"]
+    assert "现货数据拉取失败" in res2["spot"]["error"]
