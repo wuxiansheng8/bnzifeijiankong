@@ -193,11 +193,15 @@ function buildSharedTimeXAxis(
 }
 
 function buildSharedDataZoom(filterMode: 'weakFilter' | 'none' = 'weakFilter'): Record<string, unknown>[] {
+  // Default focus on ~96 candles (8h out of 48h, or 24h out of 168h) so candlesticks look crisp & bold like Binance
+  const defaultStart = rangeHours.value === 48 ? 83.33 : 85.71
   return [
     {
       type: 'inside',
       xAxisIndex: 0,
       filterMode,
+      start: defaultStart,
+      end: 100,
       zoomOnMouseWheel: true,
       moveOnMouseMove: true,
     },
@@ -300,11 +304,11 @@ function buildKlineChartOption(
       lineStyle: { color: lineColor, type: 'dashed', width: 1.2 },
       label: {
         show: true,
-        position: 'insideEndTop',
+        position: 'insideStartTop',
         formatter: () => `${pos.label} ${formatPriceAxis(pos.entryPrice)}`,
         color: '#ffffff',
         backgroundColor: lineColor,
-        padding: [2, 5],
+        padding: [2, 6],
         borderRadius: 3,
         fontSize: 10,
       },
@@ -356,7 +360,7 @@ function buildKlineChartOption(
         name: '合约 K 线',
         type: 'candlestick',
         data: klineData,
-        barMaxWidth: 10,
+        barMaxWidth: 12,
         itemStyle: {
           color: '#16a34a',
           color0: '#ef4444',
@@ -965,7 +969,9 @@ onUnmounted(() => {
       <div class="modal-header-bar">
         <div class="modal-title-group">
           <span class="modal-title-text">{{ symbol }} {{ rangeLabel }}详情</span>
-          <span class="modal-zoom-hint">四图时间轴同步 · 支持鼠标滚轮缩放</span>
+          <span class="modal-zoom-hint">
+            四图同步 · 默认聚焦近 {{ rangeHours === 48 ? '8 小时' : '24 小时' }}，滚轮可缩放全区间
+          </span>
         </div>
         <div class="range-pills">
           <button
@@ -999,7 +1005,7 @@ onUnmounted(() => {
             </div>
             <span class="chart-meta">每 2 分钟快照</span>
           </div>
-          <div ref="rateChartEl" class="chart-canvas" />
+          <div ref="rateChartEl" class="chart-canvas chart-canvas--rate" />
         </div>
 
         <!-- 2. 合约 K 线（降级回退至本地标记价格折线） -->
@@ -1013,8 +1019,8 @@ onUnmounted(() => {
               {{ hasFuturesKlines ? `${intervalLabel} K 线` : '每 2 分钟快照' }}
             </span>
           </div>
-          <div v-if="hasPriceChart" ref="priceChartEl" class="chart-canvas" />
-          <div v-else-if="loading" class="chart-canvas" />
+          <div v-if="hasPriceChart" ref="priceChartEl" class="chart-canvas chart-canvas--kline" />
+          <div v-else-if="loading" class="chart-canvas chart-canvas--kline" />
           <div v-else class="price-empty-tip">
             暂无历史价格记录
           </div>
@@ -1038,8 +1044,8 @@ onUnmounted(() => {
               </span>
             </div>
           </div>
-          <div v-if="hasFuturesFlow" ref="futuresFlowChartEl" class="chart-canvas" />
-          <div v-else-if="loading" class="chart-canvas" />
+          <div v-if="hasFuturesFlow" ref="futuresFlowChartEl" class="chart-canvas chart-canvas--flow" />
+          <div v-else-if="loading" class="chart-canvas chart-canvas--flow" />
           <div v-else class="price-empty-tip">
             {{ futuresFlow?.error || futuresFlow?.reason || '暂无合约主动买卖数据' }}
           </div>
@@ -1063,8 +1069,8 @@ onUnmounted(() => {
               </span>
             </div>
           </div>
-          <div v-if="hasSpotFlow" ref="spotFlowChartEl" class="chart-canvas" />
-          <div v-else-if="loading" class="chart-canvas" />
+          <div v-if="hasSpotFlow" ref="spotFlowChartEl" class="chart-canvas chart-canvas--flow" />
+          <div v-else-if="loading" class="chart-canvas chart-canvas--flow" />
           <div v-else class="price-empty-tip">
             {{ spotFlow?.reason || spotFlow?.error || '币安现货无此交易对或暂无数据' }}
           </div>
@@ -1150,8 +1156,19 @@ onUnmounted(() => {
 }
 
 .chart-canvas {
-  height: 172px;
   width: 100%;
+}
+
+.chart-canvas--rate {
+  height: 150px;
+}
+
+.chart-canvas--kline {
+  height: 240px;
+}
+
+.chart-canvas--flow {
+  height: 165px;
 }
 
 .chart-block-header {
