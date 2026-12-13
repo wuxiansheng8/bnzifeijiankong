@@ -17,13 +17,14 @@ config = load_settings()
 # Lightweight 30s TTL cache (max 64 entries) for on-demand kline taker flow queries
 _FLOW_CACHE_TTL_SEC = 30.0
 _FLOW_CACHE_MAX = 64
-_flow_cache: Dict[Tuple[str, str, int], Tuple[float, Dict[str, Any]]] = {}
+_flow_cache: Dict[Tuple[str, str, int, int], Tuple[float, Dict[str, Any]]] = {}
 
 
 def parse_taker_flow_klines(raw: list) -> Dict[str, Any]:
     """
     Parse Binance Spot (/api/v3/klines) or Futures (/fapi/v1/klines) candle arrays.
     Index 0: open time (ms)
+    Index 1..4: open, high, low, close
     Index 7: quote asset volume (total USDT volume)
     Index 10: taker buy quote asset volume (active buy USDT volume)
     """
@@ -35,6 +36,10 @@ def parse_taker_flow_klines(raw: list) -> Dict[str, Any]:
         if not isinstance(k, (list, tuple)) or len(k) < 11:
             continue
         ts = int(k[0])
+        open_p = float(k[1])
+        high_p = float(k[2])
+        low_p = float(k[3])
+        close_p = float(k[4])
         quote_vol = float(k[7])
         buy_vol = float(k[10])
         sell_vol = max(0.0, quote_vol - buy_vol)
@@ -43,6 +48,10 @@ def parse_taker_flow_klines(raw: list) -> Dict[str, Any]:
         total_sell += sell_vol
         items.append({
             "ts": ts,
+            "o": open_p,
+            "h": high_p,
+            "l": low_p,
+            "c": close_p,
             "buy": round(buy_vol, 2),
             "sell": round(sell_vol, 2),
             "net": round(net_vol, 2),

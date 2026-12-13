@@ -88,11 +88,15 @@ async def test_taker_flow_parses_buy_sell_net_and_handles_missing_spot():
 
     # 2 candles: quoteVol=1000, buyVol=650 -> sell=350, net=+300; quoteVol=500, buyVol=100 -> sell=400, net=-300
     raw_klines = [
-        [1700000000000, "1", "1", "1", "1", "100", 1700003599999, "1000.0", 50, "65", "650.0", "0"],
-        [1700003600000, "1", "1", "1", "1", "50", 1700007199999, "500.0", 25, "10", "100.0", "0"],
+        [1700000000000, "1.10", "1.25", "1.05", "1.20", "100", 1700003599999, "1000.0", 50, "65", "650.0", "0"],
+        [1700003600000, "1.20", "1.22", "1.08", "1.12", "50", 1700007199999, "500.0", 25, "10", "100.0", "0"],
     ]
     parsed = funding_api.parse_taker_flow_klines(raw_klines)
     assert parsed["available"] is True
+    assert parsed["items"][0]["o"] == 1.10
+    assert parsed["items"][0]["h"] == 1.25
+    assert parsed["items"][0]["l"] == 1.05
+    assert parsed["items"][0]["c"] == 1.20
     assert parsed["items"][0]["buy"] == 650.0
     assert parsed["items"][0]["sell"] == 350.0
     assert parsed["items"][0]["net"] == 300.0

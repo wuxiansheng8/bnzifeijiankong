@@ -2,16 +2,19 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { NModal, NSpin } from 'naive-ui'
 import * as echarts from 'echarts/core'
-import { BarChart, LineChart } from 'echarts/charts'
+import { BarChart, CandlestickChart, LineChart } from 'echarts/charts'
 import {
   AxisPointerComponent,
   DataZoomComponent,
   GridComponent,
+  MarkLineComponent,
+  MarkPointComponent,
   TooltipComponent,
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsType, EChartsCoreOption } from 'echarts/core'
 import { useThemeStore } from '@/stores/theme'
+import { usePositionsStore } from '@/stores/positions'
 import {
   api,
   type FundingHistoryPoint,
@@ -22,10 +25,13 @@ import {
 echarts.use([
   LineChart,
   BarChart,
+  CandlestickChart,
   GridComponent,
   TooltipComponent,
   AxisPointerComponent,
   DataZoomComponent,
+  MarkLineComponent,
+  MarkPointComponent,
   CanvasRenderer,
 ])
 
@@ -39,6 +45,7 @@ const emit = defineEmits<{
 }>()
 
 const themeStore = useThemeStore()
+const positionsStore = usePositionsStore()
 
 const rangeHours = ref<48 | 168>(48)
 const loading = ref<boolean>(false)
@@ -66,6 +73,40 @@ const hasPricePoints = computed<boolean>(() =>
 const hasFuturesFlow = computed<boolean>(
   () => Boolean(futuresFlow.value?.available && futuresFlow.value.items.length > 0),
 )
+
+const hasFuturesKlines = computed<boolean>(() =>
+  Boolean(
+    futuresFlow.value?.available &&
+      futuresFlow.value.items.some(
+        (it) =>
+          typeof it.o === 'number' &&
+          typeof it.h === 'number' &&
+          typeof it.l === 'number' &&
+          typeof it.c === 'number',
+      ),
+  ),
+)
+
+const hasPriceChart = computed<boolean>(() => hasFuturesKlines.value || hasPricePoints.value)
+
+const symbolPositions = computed<Array<{ entryPrice: number; isLong: boolean; label: string }>>(() => {
+  const sym = (props.symbol || '').trim().toUpperCase()
+  if (!sym) return []
+  const list: Array<{ entryPrice: number; isLong: boolean; label: string }> = []
+  for (const acc of positionsStore.accounts) {
+    for (const pos of acc.positions) {
+      if (pos.symbol.toUpperCase() !== sym || pos.position_amt === 0 || pos.entry_price <= 0) continue
+      const isLong =
+        pos.position_side === 'LONG' ? true : pos.position_side === 'SHORT' ? false : pos.position_amt > 0
+      list.push({
+        entryPrice: pos.entry_price,
+        isLong,
+        label: positionsStore.accounts.length > 1 ? `${acc.label}开仓` : '开仓均价',
+      })
+    }
+  }
+  return list
+})
 
 const hasSpotFlow = computed<boolean>(
   () => Boolean(spotFlow.value?.available && spotFlow.value.items.length > 0),
@@ -151,21 +192,20 @@ function buildSharedTimeXAxis(
   }
 }
 
-function buildSharedDataZoom(): Record<string, unknown>[] {
+function buildSharedDataZoom(filterMode: 'weakFilter' | 'none' = 'weakFilter'): Record<string, unknown>[] {
   return [
     {
       type: 'inside',
       xAxisIndex: 0,
-      filterMode: 'none',
+      filterMode,
       zoomOnMouseWheel: true,
       moveOnMouseMove: true,
     },
   ]
 }
 
-function buildNetFlowOption(
+function buildKlineChartOption(
   items: TakerFlowPoint[],
-  titleName: string,
   minTs: number,
   maxTs: number,
 ): EChartsCoreOption {
@@ -175,23 +215,107 @@ function buildNetFlowOption(
   const tooltipBg = isDark ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 255, 255, 0.96)'
   const tooltipBorder = isDark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.12)'
 
-  const barData = items.map((it) => ({
-    value: [toMs(it.ts), it.net],
-    buy: it.buy,
-    sell: it.sell,
-    net: it.net,
-    ts: toMs(it.ts),
-    itemStyle: {
-      color: it.net >= 0 ? '#16a34a' : '#ef4444',
-      borderRadius: it.net >= 0 ? [2, 2, 0, 0] : [0, 0, 2, 2],
-    },
-  }))
+  // ECharts time-axis candlestick format: [ts, open, close, low, high]
+  const klineData: Array<[number, number, number, number, number]> = []
+  let highPt: { ts: number; val: number } | null = null
+  let lowPt: { ts: number; val: number } | null = null
+  for (const it of items) {
+    if (
+      typeof it.o !== 'number' ||
+      typeof it.h !== 'number' ||
+      typeof it.l !== 'number' ||
+      typeof it.c !== 'number'
+    ) {
+      continue
+    }
+    const ts = toMs(it.ts)
+    klineData.push([ts, it.o, it.c, it.l, it.h])
+    if (!highPt || it.h > highPt.val) highPt = { ts, val: it.h }
+    if (!lowPt || it.l < lowPt.val) lowPt = { ts, val: it.l }
+  }
+
+  const lastClose = klineData.length > 0 ? klineData[klineData.length - 1][2] : null
+
+  const markPointData: Array<Record<string, unknown>> = []
+  if (highPt) {
+    const hVal = highPt.val
+    markPointData.push({
+      coord: [highPt.ts, hVal],
+      value: formatPriceAxis(hVal),
+      symbol: 'circle',
+      symbolSize: 5,
+      itemStyle: { color: '#16a34a' },
+      label: {
+        show: true,
+        position: 'top',
+        distance: 4,
+        color: textColor,
+        fontSize: 10,
+        fontWeight: 600,
+        formatter: () => formatPriceAxis(hVal),
+      },
+    })
+  }
+  if (lowPt) {
+    const lVal = lowPt.val
+    markPointData.push({
+      coord: [lowPt.ts, lVal],
+      value: formatPriceAxis(lVal),
+      symbol: 'circle',
+      symbolSize: 5,
+      itemStyle: { color: '#ef4444' },
+      label: {
+        show: true,
+        position: 'bottom',
+        distance: 4,
+        color: textColor,
+        fontSize: 10,
+        fontWeight: 600,
+        formatter: () => formatPriceAxis(lVal),
+      },
+    })
+  }
+
+  const markLineData: Array<Record<string, unknown>> = []
+  if (lastClose !== null) {
+    markLineData.push({
+      yAxis: lastClose,
+      lineStyle: { color: isDark ? '#94a3b8' : '#64748b', type: 'dashed', width: 1 },
+      label: {
+        show: true,
+        position: 'end',
+        formatter: () => formatPriceAxis(lastClose),
+        color: '#ffffff',
+        backgroundColor: isDark ? '#475569' : '#334155',
+        padding: [2, 5],
+        borderRadius: 3,
+        fontSize: 10,
+      },
+    })
+  }
+  for (const pos of symbolPositions.value) {
+    const lineColor = pos.isLong ? '#16a34a' : '#ef4444'
+    markLineData.push({
+      yAxis: pos.entryPrice,
+      lineStyle: { color: lineColor, type: 'dashed', width: 1.2 },
+      label: {
+        show: true,
+        position: 'insideEndTop',
+        formatter: () => `${pos.label} ${formatPriceAxis(pos.entryPrice)}`,
+        color: '#ffffff',
+        backgroundColor: lineColor,
+        padding: [2, 5],
+        borderRadius: 3,
+        fontSize: 10,
+      },
+    })
+  }
 
   return {
     animation: false,
     backgroundColor: 'transparent',
     textStyle: { color: textColor },
-    dataZoom: buildSharedDataZoom(),
+    dataZoom: buildSharedDataZoom('weakFilter'),
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'line', lineStyle: { type: 'dashed' } },
@@ -200,37 +324,167 @@ function buildNetFlowOption(
       textStyle: { color: textColor, fontSize: 12 },
       formatter: (params: unknown) => {
         const list = Array.isArray(params) ? params : [params]
-        const first = list[0] as { data?: { ts: number; buy: number; sell: number; net: number } } | undefined
-        const item = first?.data
-        if (!item) return ''
-        const total = item.buy + item.sell
-        const buyRatio = total > 0 ? ((item.buy / total) * 100).toFixed(1) : '0.0'
-        const netColor = item.net >= 0 ? '#16a34a' : '#ef4444'
+        const first = list[0] as { value?: [number, number, number, number, number] } | undefined
+        const v = first?.value
+        if (!v || v.length < 5) return ''
+        const [ts, o, c, l, h] = v
+        const pct = o > 0 ? ((c - o) / o) * 100 : 0
+        const color = c >= o ? '#16a34a' : '#ef4444'
+        const sign = pct > 0 ? '+' : ''
         return [
-          `<div style="font-weight:600;margin-bottom:4px">${formatTimeLabel(item.ts)} · ${titleName}</div>`,
-          `<div>主动买入：<b style="color:#16a34a">${formatUsdCompact(item.buy)}</b>（${buyRatio}%）</div>`,
-          `<div>主动卖出：<b style="color:#ef4444">${formatUsdCompact(item.sell)}</b></div>`,
-          `<div>净流入：<b style="color:${netColor}">${formatUsdCompact(item.net, true)}</b></div>`,
+          `<div style="font-weight:600;margin-bottom:4px">${formatTimeLabel(ts)} · 合约 K 线</div>`,
+          `<div>开 <b>${formatPriceAxis(o)}</b> &nbsp; 高 <b style="color:#16a34a">${formatPriceAxis(h)}</b></div>`,
+          `<div>低 <b style="color:#ef4444">${formatPriceAxis(l)}</b> &nbsp; 收 <b style="color:${color}">${formatPriceAxis(c)}</b></div>`,
+          `<div>涨跌：<b style="color:${color}">${sign}${pct.toFixed(2)}%</b></div>`,
         ].join('')
       },
     },
-    grid: { left: 68, right: 34, top: 12, bottom: 24 },
+    grid: { left: 68, right: 64, top: 18, bottom: 24 },
     xAxis: buildSharedTimeXAxis(minTs, maxTs, textColor, splitLineColor),
     yAxis: {
       type: 'value',
+      scale: true,
       axisLabel: {
         color: textColor,
         fontSize: 11,
-        formatter: (val: number) => formatUsdCompact(val, true),
+        formatter: (val: number) => formatPriceAxis(val),
       },
       splitLine: { lineStyle: { color: splitLineColor } },
     },
     series: [
       {
+        name: '合约 K 线',
+        type: 'candlestick',
+        data: klineData,
+        barMaxWidth: 10,
+        itemStyle: {
+          color: '#16a34a',
+          color0: '#ef4444',
+          borderColor: '#16a34a',
+          borderColor0: '#ef4444',
+        },
+        markPoint: {
+          silent: true,
+          data: markPointData,
+        },
+        markLine: {
+          silent: true,
+          symbol: ['none', 'none'],
+          data: markLineData,
+        },
+      },
+    ],
+  }
+}
+
+function buildNetFlowOption(
+  items: TakerFlowPoint[],
+  titleName: string,
+  minTs: number,
+  maxTs: number,
+  cvdColor: string,
+): EChartsCoreOption {
+  const isDark = themeStore.theme === 'dark'
+  const textColor = isDark ? '#e6edff' : '#16203a'
+  const splitLineColor = isDark ? 'rgba(255,255,255,.08)' : 'rgba(0,0,0,.08)'
+  const tooltipBg = isDark ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 255, 255, 0.96)'
+  const tooltipBorder = isDark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.12)'
+
+  let runningCvd = 0
+  const barData: Array<Record<string, unknown>> = []
+  const cvdData: Array<[number, number]> = []
+
+  for (const it of items) {
+    const ts = toMs(it.ts)
+    runningCvd += it.net
+    const cvdRounded = Math.round(runningCvd * 100) / 100
+    barData.push({
+      value: [ts, it.net],
+      buy: it.buy,
+      sell: it.sell,
+      net: it.net,
+      cvd: cvdRounded,
+      ts,
+      itemStyle: {
+        color: it.net >= 0 ? '#16a34a' : '#ef4444',
+        borderRadius: it.net >= 0 ? [2, 2, 0, 0] : [0, 0, 2, 2],
+      },
+    })
+    cvdData.push([ts, cvdRounded])
+  }
+
+  return {
+    animation: false,
+    backgroundColor: 'transparent',
+    textStyle: { color: textColor },
+    dataZoom: buildSharedDataZoom('weakFilter'),
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'line', lineStyle: { type: 'dashed' } },
+      backgroundColor: tooltipBg,
+      borderColor: tooltipBorder,
+      textStyle: { color: textColor, fontSize: 12 },
+      formatter: (params: unknown) => {
+        const list = Array.isArray(params) ? params : [params]
+        const barEntry = list.find(
+          (p) => (p as { seriesType?: string }).seriesType === 'bar',
+        ) as { data?: { ts: number; buy: number; sell: number; net: number; cvd: number } } | undefined
+        const item = barEntry?.data
+        if (!item) return ''
+        const total = item.buy + item.sell
+        const buyRatio = total > 0 ? ((item.buy / total) * 100).toFixed(1) : '0.0'
+        const netColor = item.net >= 0 ? '#16a34a' : '#ef4444'
+        const cvdColorText = item.cvd >= 0 ? '#16a34a' : '#ef4444'
+        return [
+          `<div style="font-weight:600;margin-bottom:4px">${formatTimeLabel(item.ts)} · ${titleName}</div>`,
+          `<div>主动买入：<b style="color:#16a34a">${formatUsdCompact(item.buy)}</b>（${buyRatio}%）</div>`,
+          `<div>主动卖出：<b style="color:#ef4444">${formatUsdCompact(item.sell)}</b></div>`,
+          `<div>单根净流入：<b style="color:${netColor}">${formatUsdCompact(item.net, true)}</b></div>`,
+          `<div>累计趋势(CVD)：<b style="color:${cvdColorText}">${formatUsdCompact(item.cvd, true)}</b></div>`,
+        ].join('')
+      },
+    },
+    grid: { left: 68, right: 64, top: 14, bottom: 24 },
+    xAxis: buildSharedTimeXAxis(minTs, maxTs, textColor, splitLineColor),
+    yAxis: [
+      {
+        type: 'value',
+        axisLabel: {
+          color: textColor,
+          fontSize: 11,
+          formatter: (val: number) => formatUsdCompact(val, true),
+        },
+        splitLine: { lineStyle: { color: splitLineColor } },
+      },
+      {
+        type: 'value',
+        position: 'right',
+        scale: true,
+        axisLabel: {
+          color: cvdColor,
+          fontSize: 10,
+          formatter: (val: number) => formatUsdCompact(val, true),
+        },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
         name: titleName,
         type: 'bar',
+        yAxisIndex: 0,
         barMaxWidth: 10,
         data: barData,
+      },
+      {
+        name: '累计净流入(CVD)',
+        type: 'line',
+        yAxisIndex: 1,
+        smooth: false,
+        showSymbol: false,
+        lineStyle: { width: 1.8, color: cvdColor },
+        itemStyle: { color: cvdColor },
+        data: cvdData,
       },
     ],
   }
@@ -271,7 +525,7 @@ function buildLineChartOptions(
         return `<div style="font-weight:600;margin-bottom:3px">${formatTimeLabel(first.value[0])}</div><div>资金费率：<b>${first.value[1].toFixed(4)}%</b></div>`
       },
     },
-    grid: { left: 68, right: 34, top: 12, bottom: 24 },
+    grid: { left: 68, right: 64, top: 12, bottom: 24 },
     xAxis: buildSharedTimeXAxis(minTs, maxTs, textColor, splitLineColor),
     yAxis: {
       type: 'value',
@@ -320,7 +574,7 @@ function buildLineChartOptions(
         return `<div style="font-weight:600;margin-bottom:3px">${formatTimeLabel(first.value[0])}</div><div>标记价格：<b>${pStr} USDT</b></div>`
       },
     },
-    grid: { left: 68, right: 34, top: 12, bottom: 24 },
+    grid: { left: 68, right: 64, top: 12, bottom: 24 },
     xAxis: buildSharedTimeXAxis(minTs, maxTs, textColor, splitLineColor),
     yAxis: {
       type: 'value',
@@ -413,8 +667,16 @@ function bindCrossChartSync(): void {
   if (rateChart && lineTsList.length > 0) {
     entries.push({ chart: rateChart, tsList: lineTsList, maxGapMs: 15 * 60_000 })
   }
-  if (priceChart && lineTsList.length > 0) {
-    entries.push({ chart: priceChart, tsList: lineTsList, maxGapMs: 15 * 60_000 })
+  if (priceChart) {
+    if (hasFuturesKlines.value && futuresFlow.value?.items.length) {
+      entries.push({
+        chart: priceChart,
+        tsList: futuresFlow.value.items.map((it) => toMs(it.ts)),
+        maxGapMs: Math.round(flowStepMs * 1.5),
+      })
+    } else if (lineTsList.length > 0) {
+      entries.push({ chart: priceChart, tsList: lineTsList, maxGapMs: 15 * 60_000 })
+    }
   }
   if (futuresFlowChart && futuresFlow.value?.items.length) {
     entries.push({
@@ -559,9 +821,16 @@ function renderCharts(): void {
     rateChart.setOption(rateOption, true)
   }
 
-  if (priceChartEl.value && hasPricePoints.value) {
+  if (priceChartEl.value && hasPriceChart.value) {
     priceChart = initOrReuseChart(priceChart, priceChartEl.value)
-    priceChart.setOption(priceOption, true)
+    if (hasFuturesKlines.value && futuresFlow.value) {
+      priceChart.setOption(
+        buildKlineChartOption(futuresFlow.value.items, minTs, maxTs),
+        true,
+      )
+    } else {
+      priceChart.setOption(priceOption, true)
+    }
   } else if (priceChart) {
     priceChart.dispose()
     priceChart = null
@@ -570,7 +839,7 @@ function renderCharts(): void {
   if (futuresFlowChartEl.value && hasFuturesFlow.value && futuresFlow.value) {
     futuresFlowChart = initOrReuseChart(futuresFlowChart, futuresFlowChartEl.value)
     futuresFlowChart.setOption(
-      buildNetFlowOption(futuresFlow.value.items, '合约净流入', minTs, maxTs),
+      buildNetFlowOption(futuresFlow.value.items, '合约净流入', minTs, maxTs, '#3b82f6'),
       true,
     )
   } else if (futuresFlowChart) {
@@ -581,7 +850,7 @@ function renderCharts(): void {
   if (spotFlowChartEl.value && hasSpotFlow.value && spotFlow.value) {
     spotFlowChart = initOrReuseChart(spotFlowChart, spotFlowChartEl.value)
     spotFlowChart.setOption(
-      buildNetFlowOption(spotFlow.value.items, '现货净流入', minTs, maxTs),
+      buildNetFlowOption(spotFlow.value.items, '现货净流入', minTs, maxTs, '#8b5cf6'),
       true,
     )
   } else if (spotFlowChart) {
@@ -733,28 +1002,30 @@ onUnmounted(() => {
           <div ref="rateChartEl" class="chart-canvas" />
         </div>
 
-        <!-- 2. 标记价格 -->
+        <!-- 2. 合约 K 线（降级回退至本地标记价格折线） -->
         <div class="chart-block">
           <div class="chart-block-header">
             <div class="chart-block-title">
               <span class="chart-dot chart-dot--price" />
-              <span>标记价格 (USDT)</span>
+              <span>{{ hasFuturesKlines ? '合约 K 线 (USDT)' : '标记价格 (USDT)' }}</span>
             </div>
-            <span class="chart-meta">每 2 分钟快照</span>
+            <span class="chart-meta">
+              {{ hasFuturesKlines ? `${intervalLabel} K 线` : '每 2 分钟快照' }}
+            </span>
           </div>
-          <div v-if="hasPricePoints" ref="priceChartEl" class="chart-canvas" />
+          <div v-if="hasPriceChart" ref="priceChartEl" class="chart-canvas" />
           <div v-else-if="loading" class="chart-canvas" />
           <div v-else class="price-empty-tip">
-            暂无历史价格记录（每 2 分钟自动采集标记价格并绘制曲线）
+            暂无历史价格记录
           </div>
         </div>
 
-        <!-- 3. 币安合约主动买卖（样式 A：红绿双向净流入柱） -->
+        <!-- 3. 币安合约主动买卖（红绿净流入柱 + 累计趋势线 CVD） -->
         <div class="chart-block">
           <div class="chart-block-header">
             <div class="chart-block-title">
               <span class="chart-dot chart-dot--futures" />
-              <span>币安合约 · 主动买卖（{{ intervalLabel }}净流入）</span>
+              <span>币安合约 · 主动买卖（{{ intervalLabel }}净流入 + 累计趋势）</span>
             </div>
             <div v-if="hasFuturesFlow && futuresFlow" class="flow-summary tabular">
               <span>买 <b class="pos-val">{{ formatUsdCompact(futuresFlow.summary.buy) }}</b></span>
@@ -774,12 +1045,12 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 4. 币安现货主动买卖（样式 A：红绿双向净流入柱） -->
+        <!-- 4. 币安现货主动买卖（红绿净流入柱 + 累计趋势线 CVD） -->
         <div class="chart-block">
           <div class="chart-block-header">
             <div class="chart-block-title">
               <span class="chart-dot chart-dot--spot" />
-              <span>币安现货 · 主动买卖（{{ intervalLabel }}净流入）</span>
+              <span>币安现货 · 主动买卖（{{ intervalLabel }}净流入 + 累计趋势）</span>
             </div>
             <div v-if="hasSpotFlow && spotFlow" class="flow-summary tabular">
               <span>买 <b class="pos-val">{{ formatUsdCompact(spotFlow.summary.buy) }}</b></span>
@@ -879,7 +1150,7 @@ onUnmounted(() => {
 }
 
 .chart-canvas {
-  height: 155px;
+  height: 172px;
   width: 100%;
 }
 

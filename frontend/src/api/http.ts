@@ -215,6 +215,10 @@ export interface FundingHistoryPoint {
 
 export interface TakerFlowPoint {
   ts: number;
+  o?: number;
+  h?: number;
+  l?: number;
+  c?: number;
   buy: number;
   sell: number;
   net: number;
