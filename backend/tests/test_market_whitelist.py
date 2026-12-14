@@ -57,3 +57,100 @@ async def test_refresh_meta_filters_tradifi_settling_usdc_and_prunes_registry():
     assert "BTCUSDT" in all_rates
     assert "OLDUSDT" not in all_rates
     assert "WLFIUSDC" not in all_rates
+
+
+def test_is_funding_time_mismatched():
+    from app.services.market_ws import is_funding_time_mismatched
+
+    # 2026-12-14 08:00 UTC (Beijing 16:00) -> divisible by both 4 and 8
+    ts_utc_08 = 1797235200 * 1000
+    assert is_funding_time_mismatched(ts_utc_08, 8) is False
+    assert is_funding_time_mismatched(ts_utc_08, 4) is False
+    assert is_funding_time_mismatched(ts_utc_08, 1) is False
+
+    # 2026-12-14 04:00 UTC (Beijing 12:00) -> valid for 4h, mismatched for 8h
+    ts_utc_04 = 1797220800 * 1000
+    assert is_funding_time_mismatched(ts_utc_04, 4) is False
+    assert is_funding_time_mismatched(ts_utc_04, 8) is True
+
+    # 2026-12-14 05:00 UTC (Beijing 13:00) -> mismatched for both 4h and 8h (1h only)
+    ts_utc_05 = 1797224400 * 1000
+    assert is_funding_time_mismatched(ts_utc_05, 4) is True
+    assert is_funding_time_mismatched(ts_utc_05, 8) is True
+    assert is_funding_time_mismatched(ts_utc_05, 1) is False
+
+
+@pytest.mark.asyncio
+async def test_interval_change_triggers_tg_and_updates_registry_but_not_on_cold_start():
+    import asyncio
+    from unittest.mock import patch
+    from app.services import market_ws as mws_mod
+
+    svc = MarketWebSocketService()
+    svc.rest_client.get_exchange_info = AsyncMock(return_value={
+        "symbols": [
+            {"symbol": "TAIKOUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "status": "TRADING"},
+            {"symbol": "BTCUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "status": "TRADING"},
+        ]
+    })
+    svc.rest_client.get_funding_info = AsyncMock(return_value=[
+        {"symbol": "TAIKOUSDT", "fundingIntervalHours": 4},
+    ])
+
+    tg_mock = AsyncMock(return_value=True)
+    with patch.object(mws_mod, "send_interval_change_telegram", new=tg_mock):
+        # 1. Cold start: must NOT send TG
+        assert await svc.refresh_funding_meta_once() is True
+        await asyncio.sleep(0)
+        assert svc.interval_map == {"TAIKOUSDT": 4, "BTCUSDT": 8}
+        tg_mock.assert_not_awaited()
+
+        # Seed live registry with TAIKOUSDT
+        registry.update("TAIKOUSDT", -0.4192, 0.0688, 1797224400000, 4)
+
+        # 2. Runtime refresh: TAIKOUSDT changes 4h -> 1h
+        svc.rest_client.get_funding_info = AsyncMock(return_value=[
+            {"symbol": "TAIKOUSDT", "fundingIntervalHours": 1},
+        ])
+        assert await svc.refresh_funding_info_only() is True
+        await asyncio.sleep(0)
+
+        assert svc.interval_map["TAIKOUSDT"] == 1
+        assert registry.get("TAIKOUSDT")["interval_hours"] == 1
+        tg_mock.assert_awaited_once()
+        changes_arg = tg_mock.await_args.args[0]
+        assert len(changes_arg) == 1
+        assert changes_arg[0]["symbol"] == "TAIKOUSDT"
+        assert changes_arg[0]["old_hours"] == 4
+        assert changes_arg[0]["new_hours"] == 1
+
+
+@pytest.mark.asyncio
+async def test_on_message_settlement_mismatch_triggers_immediate_refresh_with_debounce():
+    import asyncio
+    from unittest.mock import patch
+    from app.services import market_ws as mws_mod
+
+    svc = MarketWebSocketService()
+    svc.interval_map = {"TAIKOUSDT": 4}
+    svc.refresh_funding_info_only = AsyncMock(return_value=True)
+
+    # UTC 05:00 (Beijing 13:00) settlement on a cached 4h symbol -> mismatch!
+    msg = [
+        {
+            "s": "TAIKOUSDT",
+            "p": "0.0688",
+            "r": "-0.004192",
+            "T": 1797224400 * 1000,
+        }
+    ]
+
+    with patch.object(mws_mod.broadcaster, "broadcast", new=AsyncMock()):
+        await svc.on_message(msg)
+        await asyncio.sleep(0)
+        assert svc.refresh_funding_info_only.await_count == 1
+
+        # Second message within 60s debounce must NOT re-trigger
+        await svc.on_message(msg)
+        await asyncio.sleep(0)
+        assert svc.refresh_funding_info_only.await_count == 1
