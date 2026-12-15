@@ -205,3 +205,33 @@ def test_ai_providers_repo_crud_and_default_promotion(tmp_path):
     finally:
         db_module.write_connection = orig_write_conn
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_collect_market_intel_uses_real_price_window_get_change():
+    import time
+    from unittest.mock import AsyncMock, patch
+    from app.services import market_intel as mi_mod
+    from app.services.registry import registry
+    from app.services.price_window import price_window_store
+
+    now_ms = int(time.time() * 1000)
+    registry.update("GUAUSDT", -0.5, 0.01433, now_ms + 3600_000, 4)
+    price_window_store.clear()
+    price_window_store.record("GUAUSDT", 0.02492, now_ms - 60 * 60_000)
+    price_window_store.record("GUAUSDT", 0.01433, now_ms)
+
+    unlisted_pair = (("unlisted", None, None), ("unlisted", None, None))
+    with (
+        patch.object(mi_mod, "_fetch_binance", new=AsyncMock(return_value=unlisted_pair)),
+        patch.object(mi_mod, "_fetch_okx", new=AsyncMock(return_value=unlisted_pair)),
+        patch.object(mi_mod, "_fetch_bybit", new=AsyncMock(return_value=unlisted_pair)),
+        patch.object(mi_mod, "_fetch_upbit", new=AsyncMock(return_value=unlisted_pair)),
+        patch.object(mi_mod, "_fetch_bitget", new=AsyncMock(return_value=unlisted_pair)),
+        patch.object(mi_mod, "_fetch_gate", new=AsyncMock(return_value=unlisted_pair)),
+    ):
+        intel = await mi_mod.collect_market_intel("GUAUSDT", window_minutes=60)
+
+    assert intel["symbol"] == "GUAUSDT"
+    assert intel["live"]["mark"] == 0.01433
+    assert intel["live"]["window_change_pct"] == pytest.approx(-42.5, abs=0.1)

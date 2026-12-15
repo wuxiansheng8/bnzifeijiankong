@@ -480,10 +480,11 @@ async def collect_market_intel(symbol: str, window_minutes: int = 60) -> Dict[st
     live_mark = reg.get("mark")
     live_rate = reg.get("rate")
     live_interval = reg.get("interval_hours")
-    base_price = price_window_store.get_base_price(fut_sym, window_minutes)
     window_change_pct = None
-    if live_mark and base_price and base_price > 0:
-        window_change_pct = round(((live_mark - base_price) / base_price) * 100, 2)
+    if isinstance(live_mark, (int, float)) and live_mark > 0:
+        chg_info = price_window_store.get_change(fut_sym, float(live_mark), window_minutes)
+        if chg_info and chg_info.get("change_pct") is not None:
+            window_change_pct = round(float(chg_info["change_pct"]), 2)
 
     exchanges_meta = [
         ("binance", "币安 (Binance)", _fetch_binance),
