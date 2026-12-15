@@ -136,6 +136,11 @@ class BinanceRESTClient:
         """POST request"""
         return await self._request("POST", url, params, signed, sapi)
 
+    async def put(self, url: str, params: dict = None, signed: bool = False,
+                  sapi: bool = False) -> Any:
+        """PUT request"""
+        return await self._request("PUT", url, params, signed, sapi)
+
     async def delete(self, url: str, params: dict = None, signed: bool = False,
                      sapi: bool = False) -> Any:
         """DELETE request"""
@@ -172,6 +177,18 @@ class BinanceRESTClient:
             {"symbol": symbol.upper(), "interval": interval, "limit": limit},
             sapi=True,  # Routes to https://api.binance.com (shared host for /api/v3 and /sapi/v1)
         )
+
+    async def create_listen_key(self) -> dict:
+        """Create a USD-M Futures User Data Stream listenKey (USER_STREAM, Weight: 1, no signature)."""
+        return await self.post("/fapi/v1/listenKey", signed=False)
+
+    async def keepalive_listen_key(self) -> dict:
+        """Extend USD-M Futures User Data Stream listenKey validity by 60 minutes (Weight: 1)."""
+        return await self.put("/fapi/v1/listenKey", signed=False)
+
+    async def delete_listen_key(self) -> dict:
+        """Close USD-M Futures User Data Stream listenKey (Weight: 1)."""
+        return await self.delete("/fapi/v1/listenKey", signed=False)
     
     async def get_position_risk(self, symbol: Optional[str] = None) -> list:
         """Get position risk (requires signature)"""
@@ -229,12 +246,22 @@ class BinanceRESTClient:
             params["symbol"] = symbol
         return await self.delete("/fapi/v1/algoOrder", params, signed=True)
     
-    async def get_user_trades(self, symbol: str, start_time: int = None,
-                             limit: int = 50) -> list:
-        """Get account trade history (requires signature)"""
-        params = {"symbol": symbol, "limit": limit}
-        if start_time:
+    async def get_user_trades(
+        self,
+        symbol: str,
+        start_time: Optional[int] = None,
+        limit: int = 200,
+        from_id: Optional[int] = None,
+    ) -> list:
+        """
+        Get account trade history (Weight: 5, requires signature).
+        When start_time and from_id are omitted, Binance returns the most recent `limit` trades.
+        """
+        params: Dict[str, Any] = {"symbol": symbol, "limit": limit}
+        if start_time is not None:
             params["startTime"] = start_time
+        if from_id is not None:
+            params["fromId"] = from_id
         
         return await self.get("/fapi/v1/userTrades", params, signed=True)
     

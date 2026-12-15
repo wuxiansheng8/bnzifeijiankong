@@ -1,6 +1,6 @@
 import asyncio
 import time
-from typing import Dict, Set
+from typing import Dict, Optional, Set
 from loguru import logger
 
 from app.db import get_read_conn, execute_write
@@ -37,6 +37,14 @@ class AccountsSyncService:
         self.prev_positions: Dict[str, Dict[str, float]] = {}  # account_id -> {symbol: position_amt}
         self.changed_symbols: Dict[str, Set[str]] = {}  # account_id -> set of changed symbols
         self.pending_trade_retry: Dict[str, Set[str]] = {}  # account_id -> symbols whose trade sync failed
+        self._account_locks: Dict[str, asyncio.Lock] = {}
+
+    def _get_account_lock(self, account_id: str) -> asyncio.Lock:
+        lock = self._account_locks.get(account_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._account_locks[account_id] = lock
+        return lock
     
     async def sync_account(self, account: dict):
         """Sync single account positions and balance"""
@@ -137,17 +145,15 @@ class AccountsSyncService:
             if not symbols:
                 return failed_symbols
             
-            # 7 days ago
-            start_time = int(time.time() * 1000) - (7 * 86400 * 1000)
-            
             all_trades = []
-            # Serial processing with small delay to avoid burst
+            # Serial processing with small delay to avoid burst.
+            # Omit startTime so Binance returns the latest 200 trades (never truncated by old fills).
             for i, symbol in enumerate(symbols):
                 try:
                     if i > 0:
                         await asyncio.sleep(0.1)  # 100ms delay between requests
                     
-                    trades_data = await client.get_user_trades(symbol, start_time, limit=50)
+                    trades_data = await client.get_user_trades(symbol, limit=200)
                     trades = parse_user_trades(trades_data)
                     all_trades.extend(trades)
                 except Exception as e:
@@ -173,6 +179,64 @@ class AccountsSyncService:
         except Exception:
             return 3
 
+    async def broadcast_positions_snapshot(self) -> None:
+        """Read latest positions/balances from DB and broadcast over WS with unified updated_at."""
+        with get_read_conn(config.DB_PATH) as conn:
+            fresh_accounts = AccountsRepository.get_enabled(conn)
+            positions = PositionsRepository.get_all_positions(conn)
+            balances = AccountBalanceRepository.get_all_balances(conn)
+
+        positions_by_account = {}
+        for pos in positions:
+            acc_id = pos["account_id"]
+            if acc_id not in positions_by_account:
+                positions_by_account[acc_id] = []
+            positions_by_account[acc_id].append(pos)
+
+        accounts_data = []
+        latest_sync = 0
+        for acc in fresh_accounts:
+            acc_id = acc["id"]
+            last_sync = int(acc.get("last_sync_at") or 0)
+            if last_sync > latest_sync:
+                latest_sync = last_sync
+            balance = next((b for b in balances if b["account_id"] == acc_id), {})
+
+            accounts_data.append({
+                "id": acc_id,
+                "label": acc["label"],
+                "last_sync_at": acc.get("last_sync_at"),
+                "last_error": acc.get("last_error"),
+                "can_trade": account_can_trade(acc.get("permissions")),
+                "total_margin_balance": balance.get("total_margin_balance", 0),
+                "available_balance": balance.get("available_balance", 0),
+                "total_unrealized_profit": balance.get("total_unrealized_profit", 0),
+                "positions": positions_by_account.get(acc_id, [])
+            })
+
+        await broadcaster.broadcast("positions", {
+            "updated_at": latest_sync or int(time.time() * 1000),
+            "accounts": accounts_data
+        })
+
+    async def sync_now(self, account_id: Optional[str] = None) -> None:
+        """On-demand immediate Binance sync (triggered by User Data Stream or manual UI refresh)."""
+        with get_read_conn(config.DB_PATH) as conn:
+            if account_id:
+                acc = AccountsRepository.get_by_id(conn, account_id)
+                targets = [acc] if (acc and acc.get("enabled")) else []
+            else:
+                targets = AccountsRepository.get_enabled(conn)
+        if not targets:
+            return
+
+        async def _sync_guarded(acc: dict):
+            async with self._get_account_lock(acc["id"]):
+                return await self.sync_account(acc)
+
+        await asyncio.gather(*[_sync_guarded(acc) for acc in targets], return_exceptions=True)
+        await self.broadcast_positions_snapshot()
+
     async def run(self):
         """Main sync loop: interval hot-reloaded from settings"""
         self.running = True
@@ -190,49 +254,14 @@ class AccountsSyncService:
                     await asyncio.sleep(sync_interval)
                     continue
                 
-                # Sync all accounts concurrently (but isolated)
-                tasks = [self.sync_account(acc) for acc in accounts]
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                
-                # Collect successful syncs for broadcast
-                success_count = sum(1 for r in results if r is True)
-                
-                # Re-read latest account sync timestamps & errors so failed accounts are visible in UI
-                with get_read_conn(config.DB_PATH) as conn:
-                    fresh_accounts = AccountsRepository.get_enabled(conn)
-                    positions = PositionsRepository.get_all_positions(conn)
-                    balances = AccountBalanceRepository.get_all_balances(conn)
-                
-                # Group by account
-                positions_by_account = {}
-                for pos in positions:
-                    acc_id = pos["account_id"]
-                    if acc_id not in positions_by_account:
-                        positions_by_account[acc_id] = []
-                    positions_by_account[acc_id].append(pos)
-                
-                # Build broadcast data
-                accounts_data = []
-                for acc in fresh_accounts:
-                    acc_id = acc["id"]
-                    balance = next((b for b in balances if b["account_id"] == acc_id), {})
-                    
-                    accounts_data.append({
-                        "id": acc_id,
-                        "label": acc["label"],
-                        "last_sync_at": acc.get("last_sync_at"),
-                        "last_error": acc.get("last_error"),
-                        "can_trade": account_can_trade(acc.get("permissions")),
-                        "total_margin_balance": balance.get("total_margin_balance", 0),
-                        "available_balance": balance.get("available_balance", 0),
-                        "total_unrealized_profit": balance.get("total_unrealized_profit", 0),
-                        "positions": positions_by_account.get(acc_id, [])
-                    })
-                
-                await broadcaster.broadcast("positions", {
-                    "updated_at": int(time.time() * 1000),
-                    "accounts": accounts_data
-                })
+                # Sync all accounts concurrently (per-account locked to avoid duplicate burst with WS trigger)
+                async def _sync_guarded(acc: dict):
+                    async with self._get_account_lock(acc["id"]):
+                        return await self.sync_account(acc)
+
+                tasks = [_sync_guarded(acc) for acc in accounts]
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await self.broadcast_positions_snapshot()
                 
                 await asyncio.sleep(sync_interval)
             
@@ -244,3 +273,15 @@ class AccountsSyncService:
         """Stop sync service"""
         self.running = False
         logger.info("Account sync service stopped")
+
+
+_active_accounts_sync: Optional[AccountsSyncService] = None
+
+
+def set_active_accounts_sync(service: Optional[AccountsSyncService]) -> None:
+    global _active_accounts_sync
+    _active_accounts_sync = service
+
+
+def get_active_accounts_sync() -> Optional[AccountsSyncService]:
+    return _active_accounts_sync

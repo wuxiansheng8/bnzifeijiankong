@@ -417,8 +417,7 @@ async def _refresh_account_after_close(client: BinanceRESTClient, account: dict,
 
         # Pull recent trades for closed symbol so "账户近期操作" updates immediately too
         try:
-            start_time = now - (7 * 86400 * 1000)
-            trades_raw = await client.get_user_trades(symbol, start_time=start_time, limit=20)
+            trades_raw = await client.get_user_trades(symbol, limit=50)
             trades = parse_user_trades(trades_raw)
             if trades:
                 await execute_write(TradesRepository.bulk_upsert_trades, account_id, trades)

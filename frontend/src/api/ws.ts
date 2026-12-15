@@ -12,10 +12,18 @@ export interface WsPositionsPayload {
   accounts: unknown[]
 }
 
+export interface WsOrdersChangedPayload {
+  account_id?: string
+  event?: string
+  symbol?: string
+  status?: string
+}
+
 export interface WsHandlers {
   onRates?: (items: RateItem[]) => void
   onAlert?: (a: AlertItem) => void
   onPositions?: (msg: WsPositionsPayload) => void
+  onOrdersChanged?: (ev: WsOrdersChangedPayload) => void
   onLog?: (l: LogItem) => void
   onStatus?: (s: WsStatusPayload) => void
   onReconnect?: () => void
@@ -151,6 +159,11 @@ export class WsClient {
       case 'positions': {
         const payload = (msg.positions ?? msg.data ?? msg) as WsPositionsPayload
         this.handlers.onPositions?.(payload)
+        break
+      }
+      case 'orders_changed': {
+        const payload = (msg.data ?? msg) as WsOrdersChangedPayload
+        this.handlers.onOrdersChanged?.(payload)
         break
       }
       case 'log': {

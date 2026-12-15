@@ -334,8 +334,12 @@ export const api = {
     return http.get<OverviewResponse>('/overview').then((r) => r.data);
   },
 
-  async positions(): Promise<PositionsResponse> {
-    return http.get<PositionsResponse>('/positions').then((r) => r.data);
+  async positions(refresh = false): Promise<PositionsResponse> {
+    return http
+      .get<PositionsResponse>('/positions', {
+        params: refresh ? { refresh: true } : undefined,
+      })
+      .then((r) => r.data);
   },
 
   async trades(accountId?: string, limit?: number): Promise<{ items: TradeItem[]; [key: string]: unknown }> {

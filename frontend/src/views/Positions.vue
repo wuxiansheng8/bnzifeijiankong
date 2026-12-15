@@ -870,9 +870,9 @@ async function fetchTrades(): Promise<void> {
   }
 }
 
-async function safeFetchPositions(): Promise<void> {
+async function safeFetchPositions(refresh = false): Promise<void> {
   try {
-    await positionsStore.fetchPositions()
+    await positionsStore.fetchPositions(refresh)
   } catch {
     // 轮询失败时保持当前数据，等待下一次轮询恢复
   }
@@ -907,7 +907,7 @@ async function handleManualRefresh(): Promise<void> {
   if (refreshing.value) return
   refreshing.value = true
   try {
-    await Promise.all([safeFetchPositions(), fetchTrades(), fetchOpenOrders()])
+    await Promise.all([safeFetchPositions(true), fetchTrades(), fetchOpenOrders()])
   } finally {
     refreshing.value = false
   }
@@ -1174,6 +1174,66 @@ async function handleCancelOrder(ord: OpenOrderItem): Promise<void> {
   }
 }
 
+let orderRefreshDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let lastFocusRefreshTs = 0
+
+function scheduleOrdersAndTradesRefresh(): void {
+  if (orderRefreshDebounceTimer !== null) {
+    clearTimeout(orderRefreshDebounceTimer)
+  }
+  orderRefreshDebounceTimer = setTimeout(() => {
+    orderRefreshDebounceTimer = null
+    void fetchOpenOrders()
+    void fetchTrades()
+  }, 250)
+}
+
+function handleForegroundRefresh(): void {
+  if (document.visibilityState !== 'visible') return
+  const now = Date.now()
+  if (now - lastFocusRefreshTs < 2000) return
+  lastFocusRefreshTs = now
+  void safeFetchPositions()
+  void fetchOpenOrders()
+  void fetchTrades()
+}
+
+// 币安 User Data Stream 推送 ORDER_TRADE_UPDATE / ALGO_UPDATE 时立即联动刷新挂单与成交
+watch(
+  () => positionsStore.ordersChangeSeq,
+  () => {
+    const changedAcc = positionsStore.lastOrderChangeAccountId
+    if (
+      changedAcc &&
+      selectedAccountId.value !== 'all' &&
+      changedAcc !== selectedAccountId.value
+    ) {
+      return
+    }
+    scheduleOrdersAndTradesRefresh()
+  },
+)
+
+// 当持仓笔数或数量发生变化时，同步联动刷新挂单与近期操作（兜底覆盖非本端成交）
+const positionsSignature = computed<string>(() =>
+  positionsStore.accounts
+    .map(
+      (acc) =>
+        `${acc.id}:${acc.positions
+          .map((p) => `${p.symbol}@${p.position_side}=${p.position_amt}`)
+          .sort()
+          .join(',')}`,
+    )
+    .sort()
+    .join('|'),
+)
+
+watch(positionsSignature, (next, prev) => {
+  if (prev && next !== prev) {
+    scheduleOrdersAndTradesRefresh()
+  }
+})
+
 watch(selectedAccountId, () => {
   // 切换账户时立刻清空旧账户挂单与成交，避免新账户加载超时时残留旧账户订单导致跨账户误撤
   openOrders.value = []
@@ -1187,15 +1247,17 @@ onMounted(() => {
   void safeFetchPositions()
   void fetchTrades()
   void fetchOpenOrders()
+  document.addEventListener('visibilitychange', handleForegroundRefresh)
+  window.addEventListener('focus', handleForegroundRefresh)
   pollTimer = setInterval(() => {
     void safeFetchPositions()
   }, 3000)
-  // 仅在浏览器标签页可见时每 30 秒低频刷新挂单，避免无谓消耗币安权重
+  // User Data Stream 负责实时事件驱动；此处保留 60 秒低频兜底对账（仅可见时执行）
   openOrdersTimer = setInterval(() => {
     if (document.visibilityState === 'visible') {
       void fetchOpenOrders()
     }
-  }, 30000)
+  }, 60000)
   // 每 15 秒推进时钟，确保后端停推时「超过 1 分钟未同步」提示能按时变红
   clockTimer = setInterval(() => {
     nowTick.value = Date.now()
@@ -1203,6 +1265,12 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleForegroundRefresh)
+  window.removeEventListener('focus', handleForegroundRefresh)
+  if (orderRefreshDebounceTimer !== null) {
+    clearTimeout(orderRefreshDebounceTimer)
+    orderRefreshDebounceTimer = null
+  }
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null

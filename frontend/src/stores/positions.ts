@@ -8,6 +8,13 @@ export type { AccountView }
 export const usePositionsStore = defineStore('positions', () => {
   const updatedAt = ref<number>(0)
   const accounts = ref<AccountView[]>([])
+  const ordersChangeSeq = ref<number>(0)
+  const lastOrderChangeAccountId = ref<string | null>(null)
+
+  function notifyOrdersChanged(accountId?: string): void {
+    lastOrderChangeAccountId.value = accountId ?? null
+    ordersChangeSeq.value += 1
+  }
 
   function apply(msg: { updated_at: number; accounts: unknown[] }): void {
     updatedAt.value = msg.updated_at
@@ -24,10 +31,10 @@ export const usePositionsStore = defineStore('positions', () => {
     }))
   }
 
-  async function fetchPositions(): Promise<void> {
-    const res = await api.positions()
+  async function fetchPositions(refresh = false): Promise<void> {
+    const res = await api.positions(refresh)
     const incomingTs = res.updated_at ?? 0
-    if (updatedAt.value > 0 && incomingTs > 0 && incomingTs < updatedAt.value) {
+    if (!refresh && updatedAt.value > 0 && incomingTs > 0 && incomingTs < updatedAt.value) {
       return
     }
     updatedAt.value = incomingTs
@@ -57,6 +64,9 @@ export const usePositionsStore = defineStore('positions', () => {
   return {
     updatedAt,
     accounts,
+    ordersChangeSeq,
+    lastOrderChangeAccountId,
+    notifyOrdersChanged,
     apply,
     fetchPositions,
     totalEquity,

@@ -106,10 +106,12 @@ onMounted(() => {
     onRates: (items) => marketStore.applyRates(items),
     onStatus: (s) => marketStore.setStatus(s as MarketStatus),
     onPositions: (msg) => positionsStore.apply(msg),
+    onOrdersChanged: (ev) => positionsStore.notifyOrdersChanged(ev.account_id),
     onLog: (l) => logsStore.append(l as LogItem),
     onReconnect: () => {
       void marketStore.fetchOverview()
       void positionsStore.fetchPositions()
+      positionsStore.notifyOrdersChanged()
     },
   })
   wsClient.connect()

@@ -15,7 +15,8 @@ from app.services.market_ws import market_ws_service
 from app.services.evaluator import evaluator_service
 from app.services.price_evaluator import price_evaluator_service
 from app.services.limit_order_tracker import limit_order_tracker
-from app.services.accounts import AccountsSyncService
+from app.services.accounts import AccountsSyncService, set_active_accounts_sync
+from app.services.user_data_ws import user_data_ws_service
 from app.services.housekeeping import housekeeping_service
 from app.services.notifier_worker import NotifierWorkerService
 
@@ -60,8 +61,9 @@ async def lifespan(app: FastAPI):
     background_tasks.append(task2)
     logger.info("Started: evaluator")
     
-    # 3. Accounts sync (3s interval)
+    # 3. Accounts sync (3s interval + on-demand trigger)
     accounts_sync = AccountsSyncService()
+    set_active_accounts_sync(accounts_sync)
     task3 = asyncio.create_task(accounts_sync.run())
     background_tasks.append(task3)
     logger.info("Started: accounts_sync")
@@ -86,6 +88,12 @@ async def lifespan(app: FastAPI):
     task7 = asyncio.create_task(limit_order_tracker.run())
     background_tasks.append(task7)
     logger.info("Started: limit_order_tracker")
+
+    # 8. Binance User Data Stream (real-time order/position event trigger per enabled account)
+    user_data_ws_service.set_account_update_callback(accounts_sync.sync_now)
+    task8 = asyncio.create_task(user_data_ws_service.run())
+    background_tasks.append(task8)
+    logger.info("Started: user_data_ws")
     
     logger.info("All background services started successfully")
     
@@ -100,7 +108,9 @@ async def lifespan(app: FastAPI):
     await evaluator_service.stop()
     await price_evaluator_service.stop()
     await limit_order_tracker.stop()
+    await user_data_ws_service.stop()
     await accounts_sync.stop()
+    set_active_accounts_sync(None)
     await notifier_worker.stop()
     await housekeeping_service.stop()
     

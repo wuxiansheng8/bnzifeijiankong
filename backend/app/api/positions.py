@@ -13,6 +13,7 @@ from app.repository.positions_repo import PositionsRepository
 from app.repository.account_balance_repo import AccountBalanceRepository
 from app.repository.trades_repo import TradesRepository
 from app.repository.accounts_repo import AccountsRepository
+from app.services.accounts import get_active_accounts_sync
 from app.services.binance.rest import BinanceAPIError
 from app.services.position_closer import (
     UnknownExecutionError,
@@ -49,11 +50,23 @@ _account_can_trade = account_can_trade
 
 
 @router.get("/positions")
-async def get_positions(username: str = Depends(require_auth)):
+async def get_positions(
+    refresh: bool = Query(False),
+    username: str = Depends(require_auth),
+):
     """
     Get multi-account positions summary.
+    When refresh=true (manual UI refresh button), triggers an immediate live Binance sync first.
     Returns: accounts with balances + positions, last sync time.
     """
+    if refresh:
+        sync_svc = get_active_accounts_sync()
+        if sync_svc is not None:
+            try:
+                await sync_svc.sync_now()
+            except Exception as e:
+                logger.warning(f"On-demand positions refresh error: {e}")
+
     with get_read_conn(config.DB_PATH) as conn:
         # Get all accounts
         accounts = AccountsRepository.list_all(conn)
