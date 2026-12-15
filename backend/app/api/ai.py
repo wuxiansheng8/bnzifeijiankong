@@ -313,10 +313,12 @@ async def analyze_symbol(req: AIAnalyzeRequest, username: str = Depends(require_
                 yield _sse_frame("delta", {"text": delta})
 
             full_report = "".join(chunks).strip()
+            if not full_report:
+                yield _sse_frame("error", {"message": "AI 未返回有效分析内容，请点击「重新分析」重试"})
+                return
             if sources:
                 yield _sse_frame("sources", {"items": sources})
-            if full_report:
-                set_cached_analysis(sym, provider["id"], window_minutes, intel, full_report, sources)
+            set_cached_analysis(sym, provider["id"], window_minutes, intel, full_report, sources)
             yield _sse_frame("done", {"cached": False})
 
         except Exception as e:

@@ -270,7 +270,7 @@ async def stream_ai_completion(
                 "input": user_prompt,
             }
             if enable_web_search:
-                payload["tools"] = [{"type": "web_search_preview"}]
+                payload["tools"] = [{"type": "web_search"}]
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
                     err_body = (await resp.aread()).decode("utf-8", errors="ignore")[:300]
@@ -288,9 +288,22 @@ async def stream_ai_completion(
                         continue
                     ev_type = obj.get("type")
                     if ev_type == "response.output_text.delta":
+                        if obj.get("SSE-Keep-Alive"):
+                            continue
                         delta = obj.get("delta")
                         if isinstance(delta, str) and delta:
                             yield delta
+                    elif ev_type in ("response.failed", "error"):
+                        err_obj = (
+                            (obj.get("response") or {}).get("error")
+                            if isinstance(obj.get("response"), dict)
+                            else obj.get("error")
+                        )
+                        if isinstance(err_obj, dict):
+                            err_msg = err_obj.get("message") or err_obj.get("code") or str(err_obj)
+                        else:
+                            err_msg = str(err_obj or "上游返回 response.failed")
+                        raise RuntimeError(f"AI 上游返回失败：{err_msg}")
                     elif ev_type == "response.output_text.annotation.added":
                         ann = obj.get("annotation")
                         if isinstance(ann, dict) and ann.get("type") == "url_citation":
