@@ -21,7 +21,7 @@ from app.services.housekeeping import housekeeping_service
 from app.services.notifier_worker import NotifierWorkerService
 
 # Import API routers
-from app.api import auth, overview, positions, settings, accounts, alerts, logs, funding, health, ws, price_alerts
+from app.api import auth, overview, positions, settings, accounts, alerts, logs, funding, health, ws, price_alerts, ai
 
 
 # Global task list for lifecycle management
@@ -167,6 +167,7 @@ app.include_router(alerts.router, prefix="/api", tags=["alerts"])
 app.include_router(logs.router, prefix="/api", tags=["logs"])
 app.include_router(funding.router, prefix="/api", tags=["funding"])
 app.include_router(price_alerts.router, prefix="/api", tags=["price-alerts"])
+app.include_router(ai.router, prefix="/api", tags=["ai"])
 app.include_router(ws.router, tags=["websocket"])
 
 

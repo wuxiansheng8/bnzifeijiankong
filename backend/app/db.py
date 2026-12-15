@@ -435,6 +435,35 @@ def init_schema(conn: sqlite3.Connection, web_user: str, web_pass_hash: str):
         conn.commit()
         logger.info("Schema version 5 applied successfully")
 
+    # Schema version 6: AI 异动分析配置表（支持多中转站备注、加密 Key、接口格式与自定义提示词）
+    if current_version < 6:
+        logger.info("Applying schema version 6 (ai_providers table)...")
+        import time
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS ai_providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                api_key_enc BLOB NOT NULL,
+                api_key_nonce BLOB NOT NULL,
+                api_format TEXT NOT NULL DEFAULT 'auto',
+                model TEXT NOT NULL,
+                enable_web_search INTEGER NOT NULL DEFAULT 1,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                custom_prompt TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+        """)
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+            (6, int(time.time() * 1000), "Add ai_providers table for multi-relay AI anomaly analysis"),
+        )
+        conn.commit()
+        logger.info("Schema version 6 applied successfully")
+
 
 async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
     """

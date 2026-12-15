@@ -15,6 +15,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsType, EChartsCoreOption } from 'echarts/core'
 import { useThemeStore } from '@/stores/theme'
 import { usePositionsStore } from '@/stores/positions'
+import AiAnalysisModal from '@/components/AiAnalysisModal.vue'
 import {
   api,
   type FundingHistoryPoint,
@@ -48,6 +49,7 @@ const themeStore = useThemeStore()
 const positionsStore = usePositionsStore()
 
 const rangeHours = ref<48 | 168>(48)
+const aiModalOpen = ref<boolean>(false)
 const loading = ref<boolean>(false)
 const points = ref<FundingHistoryPoint[]>([])
 const futuresFlow = ref<TakerFlowSection | null>(null)
@@ -973,23 +975,33 @@ onUnmounted(() => {
             四图同步 · 默认聚焦近 {{ rangeHours === 48 ? '8 小时' : '24 小时' }}，滚轮可缩放全区间
           </span>
         </div>
-        <div class="range-pills">
+        <div class="header-actions-group">
           <button
             type="button"
-            class="range-pill"
-            :class="{ active: rangeHours === 48 }"
-            @click="switchRange(48)"
+            class="ai-header-btn"
+            title="调用 AI 联网分析异动原因与六大所每 30 分钟量价"
+            @click="aiModalOpen = true"
           >
-            48 小时
+            AI 分析
           </button>
-          <button
-            type="button"
-            class="range-pill"
-            :class="{ active: rangeHours === 168 }"
-            @click="switchRange(168)"
-          >
-            7 天
-          </button>
+          <div class="range-pills">
+            <button
+              type="button"
+              class="range-pill"
+              :class="{ active: rangeHours === 48 }"
+              @click="switchRange(48)"
+            >
+              48 小时
+            </button>
+            <button
+              type="button"
+              class="range-pill"
+              :class="{ active: rangeHours === 168 }"
+              @click="switchRange(168)"
+            >
+              7 天
+            </button>
+          </div>
         </div>
       </div>
     </template>
@@ -1078,6 +1090,7 @@ onUnmounted(() => {
       </div>
     </n-spin>
   </n-modal>
+  <AiAnalysisModal v-model:show="aiModalOpen" :symbol="symbol" />
 </template>
 
 <style scoped>
@@ -1112,6 +1125,30 @@ onUnmounted(() => {
 .modal-zoom-hint {
   font-size: 12px;
   color: var(--text-2);
+}
+
+.header-actions-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-header-btn {
+  border: 1px solid rgba(99, 102, 241, 0.4);
+  background: rgba(99, 102, 241, 0.1);
+  color: #4f46e5;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ai-header-btn:hover {
+  background: linear-gradient(135deg, #2563eb, #7c3aed);
+  border-color: transparent;
+  color: #ffffff;
 }
 
 .range-pills {

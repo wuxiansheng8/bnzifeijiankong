@@ -252,6 +252,9 @@
           免打扰期间仅静音 FlashDuty 电话，Telegram 照常发送；该行为固定，不提供开关
         </n-alert>
       </GlassCard>
+
+      <!-- 6. AI 异动分析配置（独立保存，无需点底部全局保存） -->
+      <AiProvidersCard />
     </div>
 
     <!-- 底部固定保存栏 -->
@@ -359,6 +362,7 @@ import {
   type DataTableColumns,
 } from 'naive-ui';
 import GlassCard from '@/components/GlassCard.vue';
+import AiProvidersCard from '@/components/AiProvidersCard.vue';
 import {
   api,
   type AccountItem,

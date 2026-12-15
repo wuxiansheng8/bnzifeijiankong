@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { NButton } from 'naive-ui'
 import GlassCard from '@/components/GlassCard.vue'
 import SymbolHistoryDrawer from '@/components/SymbolHistoryDrawer.vue'
+import AiAnalysisModal from '@/components/AiAnalysisModal.vue'
 import { useFavoritesStore } from '@/stores/favorites'
 import {
   api,
@@ -72,11 +73,18 @@ const visibleItems = computed<PriceMarketItem[]>(() =>
 
 const drawerOpen = ref<boolean>(false)
 const activeSymbol = ref<string>('')
+const aiModalOpen = ref<boolean>(false)
+const aiSymbol = ref<string>('')
 let pollTimer: number | null = null
 
 function openDrawer(symbol: string): void {
   activeSymbol.value = symbol
   drawerOpen.value = true
+}
+
+function openAiModal(symbol: string): void {
+  aiSymbol.value = symbol
+  aiModalOpen.value = true
 }
 
 function toggleSort(): void {
@@ -272,6 +280,7 @@ onUnmounted(() => {
           <span class="align-right">当前标记价</span>
           <span class="align-right col-base">{{ activeWindow }}分钟前价</span>
           <span class="align-right col-rate">当前费率</span>
+          <span class="align-right col-ai">AI</span>
         </div>
 
         <div v-if="visibleItems.length === 0" class="table-empty">
@@ -304,6 +313,16 @@ onUnmounted(() => {
           <span class="num-cell align-right">{{ formatPrice(item.mark) }}</span>
           <span class="num-cell align-right col-base muted-cell">{{ formatPrice(item.base_price) }}</span>
           <span class="num-cell align-right col-rate muted-cell">{{ item.rate.toFixed(4) }}%</span>
+          <span class="align-right col-ai">
+            <button
+              type="button"
+              class="ai-row-btn"
+              title="调用 AI 联网分析异动原因与六大所量价"
+              @click.stop="openAiModal(item.symbol)"
+            >
+              AI
+            </button>
+          </span>
         </div>
       </div>
 
@@ -315,6 +334,7 @@ onUnmounted(() => {
     </GlassCard>
 
     <SymbolHistoryDrawer v-model:show="drawerOpen" :symbol="activeSymbol" />
+    <AiAnalysisModal v-model:show="aiModalOpen" :symbol="aiSymbol" :window-minutes="activeWindow" />
   </div>
 </template>
 
@@ -540,7 +560,7 @@ onUnmounted(() => {
 .price-head,
 .price-row {
   display: grid;
-  grid-template-columns: 1.5fr 1.1fr 1fr 1fr 0.9fr;
+  grid-template-columns: 1.5fr 1.1fr 1fr 1fr 0.9fr 46px;
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
@@ -688,12 +708,30 @@ onUnmounted(() => {
 @media (max-width: 768px) {
   .price-head,
   .price-row {
-    grid-template-columns: 1.3fr 1fr 1fr;
+    grid-template-columns: 1.3fr 1fr 1fr 42px;
   }
 
   .col-base,
   .col-rate {
     display: none;
   }
+}
+
+.ai-row-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.08);
+  color: #4f46e5;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ai-row-btn:hover {
+  background: linear-gradient(135deg, #2563eb, #7c3aed);
+  border-color: transparent;
+  color: #ffffff;
 }
 </style>

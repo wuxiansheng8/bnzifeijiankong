@@ -4,6 +4,7 @@ import { NButton } from 'naive-ui'
 import GlassCard from '@/components/GlassCard.vue'
 import Countdown from '@/components/Countdown.vue'
 import SymbolHistoryDrawer from '@/components/SymbolHistoryDrawer.vue'
+import AiAnalysisModal from '@/components/AiAnalysisModal.vue'
 import { useFavoritesStore } from '@/stores/favorites'
 import { useMarketStore } from '@/stores/market'
 import type { RateItem, TriggeredItem } from '@/api/http'
@@ -70,11 +71,18 @@ const visibleRows = computed<RateItem[]>(() => {
 
 const drawerOpen = ref<boolean>(false)
 const activeSymbol = ref<string>('')
+const aiModalOpen = ref<boolean>(false)
+const aiSymbol = ref<string>('')
 let refreshTimer: number | null = null
 
 function openDrawer(symbol: string): void {
   activeSymbol.value = symbol
   drawerOpen.value = true
+}
+
+function openAiModal(symbol: string): void {
+  aiSymbol.value = symbol
+  aiModalOpen.value = true
 }
 
 function rateClass(rate: number | undefined | null): string {
@@ -221,6 +229,7 @@ onUnmounted(() => {
           <span class="align-right">标记价</span>
           <span class="align-right">下次结算</span>
           <span class="align-right col-dir">方向</span>
+          <span class="align-right col-ai">AI</span>
         </div>
 
         <div v-if="visibleRows.length === 0" class="table-empty">
@@ -260,6 +269,16 @@ onUnmounted(() => {
           <span class="align-right col-dir dir-cell" :class="item.rate < 0 ? 'dir-long' : 'dir-short'">
             {{ item.rate < 0 ? '做多收' : '做空收' }}
           </span>
+          <span class="align-right col-ai">
+            <button
+              type="button"
+              class="ai-row-btn"
+              title="调用 AI 联网分析异动原因与六大所量价"
+              @click.stop="openAiModal(item.symbol)"
+            >
+              AI
+            </button>
+          </span>
         </div>
       </div>
 
@@ -271,6 +290,7 @@ onUnmounted(() => {
     </GlassCard>
 
     <SymbolHistoryDrawer v-model:show="drawerOpen" :symbol="activeSymbol" />
+    <AiAnalysisModal v-model:show="aiModalOpen" :symbol="aiSymbol" />
   </div>
 </template>
 
@@ -572,7 +592,7 @@ onUnmounted(() => {
 .rate-head,
 .rate-row {
   display: grid;
-  grid-template-columns: 1.5fr 1fr 0.6fr 1fr 1fr 0.7fr;
+  grid-template-columns: 1.5fr 1fr 0.6fr 1fr 1fr 0.7fr 46px;
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
@@ -655,7 +675,7 @@ onUnmounted(() => {
 @media (max-width: 768px) {
   .rate-head,
   .rate-row {
-    grid-template-columns: 1.3fr 0.9fr 1fr 0.9fr;
+    grid-template-columns: 1.3fr 0.9fr 1fr 0.9fr 42px;
     gap: 6px;
     padding: 7px 6px;
   }
@@ -664,6 +684,24 @@ onUnmounted(() => {
   .col-dir {
     display: none;
   }
+}
+
+.ai-row-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.08);
+  color: #4f46e5;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ai-row-btn:hover {
+  background: linear-gradient(135deg, #2563eb, #7c3aed);
+  border-color: transparent;
+  color: #ffffff;
 }
 
 .align-right {

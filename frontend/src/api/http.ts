@@ -284,6 +284,87 @@ export interface PriceOverviewResponse {
   updated_at: number;
 }
 
+export type AiApiFormat = 'auto' | 'openai_chat' | 'openai_responses' | 'anthropic' | 'gemini';
+
+export interface AiProviderItem {
+  id: string;
+  name: string;
+  base_url: string;
+  api_format: AiApiFormat;
+  model: string;
+  enable_web_search: boolean;
+  is_default: boolean;
+  custom_prompt?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AiProviderPayload {
+  name: string;
+  base_url: string;
+  api_key?: string;
+  api_format: AiApiFormat;
+  model: string;
+  enable_web_search: boolean;
+  is_default?: boolean;
+  custom_prompt?: string | null;
+}
+
+export interface AiExchangeIntelRow {
+  key: string;
+  exchange: string;
+  spot_status?: 'ok' | 'unlisted' | 'error';
+  fut_status?: 'ok' | 'unlisted' | 'error';
+  spot_error?: string | null;
+  fut_error?: string | null;
+  spot_vol_24h: number | null;
+  fut_vol_24h: number | null;
+  spot_vol_2h: number | null;
+  fut_vol_2h: number | null;
+  total_vol_24h: number;
+  fut_spot_ratio: number | null;
+  change_24h: number | null;
+  spike_2h: number | null;
+  is_spot_leader?: boolean;
+  is_fut_leader?: boolean;
+}
+
+export interface AiSourceItem {
+  title: string;
+  url: string;
+}
+
+export interface AiMarketIntel {
+  symbol: string;
+  base_asset: string;
+  collected_at: number;
+  window_minutes: number;
+  live: {
+    mark: number | null;
+    rate: number | null;
+    interval_hours: number | null;
+    window_change_pct: number | null;
+    bn_fut_net_24h: number | null;
+    bn_fut_net_2h: number | null;
+    bn_spot_net_24h: number | null;
+    bn_spot_net_2h: number | null;
+  };
+  exchanges: AiExchangeIntelRow[];
+  unlisted: string[];
+  failed_exchanges?: Array<{ exchange: string; reason: string }>;
+}
+
+export interface AiAnalyzeMeta {
+  provider: {
+    id: string;
+    name: string;
+    model: string;
+    api_format: string;
+    enable_web_search: boolean;
+  };
+  cached: boolean;
+}
+
 const http = axios.create({
   baseURL: '/api',
   timeout: 15000,
@@ -471,6 +552,149 @@ export const api = {
   async cancelOpenOrder(payload: CancelOpenOrderPayload): Promise<{ success: boolean }> {
     return http.post<{ success: boolean }>('/open-orders/cancel', payload).then((r) => r.data);
   },
+
+  async aiDefaultPrompt(): Promise<{ prompt: string }> {
+    return http.get<{ prompt: string }>('/ai/default-prompt').then((r) => r.data);
+  },
+
+  async aiProviders(): Promise<{ items: AiProviderItem[] }> {
+    return http.get<{ items: AiProviderItem[] }>('/ai/providers').then((r) => r.data);
+  },
+
+  async createAiProvider(payload: AiProviderPayload): Promise<{ id: string; success: boolean }> {
+    return http.post<{ id: string; success: boolean }>('/ai/providers', payload).then((r) => r.data);
+  },
+
+  async updateAiProvider(id: string, payload: Partial<AiProviderPayload>): Promise<{ success: boolean }> {
+    return http.put<{ success: boolean }>(`/ai/providers/${encodeURIComponent(id)}`, payload).then((r) => r.data);
+  },
+
+  async setDefaultAiProvider(id: string): Promise<{ success: boolean }> {
+    return http.post<{ success: boolean }>(`/ai/providers/${encodeURIComponent(id)}/default`).then((r) => r.data);
+  },
+
+  async deleteAiProvider(id: string): Promise<{ success: boolean }> {
+    return http.delete<{ success: boolean }>(`/ai/providers/${encodeURIComponent(id)}`).then((r) => r.data);
+  },
+
+  async fetchAiModels(payload: {
+    provider_id?: string;
+    base_url?: string;
+    api_key?: string;
+    api_format?: AiApiFormat;
+  }): Promise<{ models: string[] }> {
+    return http.post<{ models: string[] }>('/ai/providers/models', payload).then((r) => r.data);
+  },
+
+  async testAiProvider(payload: {
+    provider_id?: string;
+    base_url?: string;
+    api_key?: string;
+    api_format?: AiApiFormat;
+    model?: string;
+    enable_web_search?: boolean;
+  }): Promise<{ success: boolean; resolved_format: string; latency_ms: number; reply: string }> {
+    return http
+      .post<{ success: boolean; resolved_format: string; latency_ms: number; reply: string }>(
+        '/ai/providers/test',
+        payload,
+      )
+      .then((r) => r.data);
+  },
 };
+
+export async function streamAiAnalysis(
+  params: {
+    symbol: string;
+    provider_id?: string;
+    window_minutes?: number;
+    force_refresh?: boolean;
+  },
+  callbacks: {
+    onMeta?: (meta: AiAnalyzeMeta) => void;
+    onIntel?: (intel: AiMarketIntel) => void;
+    onDelta?: (text: string) => void;
+    onSources?: (items: AiSourceItem[]) => void;
+    onDone?: (info: { cached: boolean }) => void;
+    onError?: (message: string) => void;
+  },
+  signal?: AbortSignal,
+): Promise<void> {
+  const resp = await fetch('/api/ai/analyze', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    signal,
+  });
+
+  if (!resp.ok) {
+    let errMsg = `请求失败 (HTTP ${resp.status})`;
+    try {
+      const data = (await resp.json()) as { detail?: string; message?: string };
+      if (data.detail) errMsg = data.detail;
+      else if (data.message) errMsg = data.message;
+    } catch {
+      // ignore json parse failure
+    }
+    callbacks.onError?.(errMsg);
+    return;
+  }
+
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    callbacks.onError?.('浏览器不支持流式响应');
+    return;
+  }
+
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const dispatchBlock = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (eventName === 'meta') callbacks.onMeta?.(payload as unknown as AiAnalyzeMeta);
+    else if (eventName === 'intel') callbacks.onIntel?.(payload as unknown as AiMarketIntel);
+    else if (eventName === 'delta') callbacks.onDelta?.(String(payload.text ?? ''));
+    else if (eventName === 'sources') {
+      const items = Array.isArray(payload.items) ? (payload.items as AiSourceItem[]) : [];
+      callbacks.onSources?.(items);
+    } else if (eventName === 'done') callbacks.onDone?.({ cached: Boolean(payload.cached) });
+    else if (eventName === 'error') callbacks.onError?.(String(payload.message ?? 'AI 分析失败'));
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const part of parts) {
+        if (part.trim()) dispatchBlock(part);
+      }
+    }
+    if (buffer.trim()) {
+      dispatchBlock(buffer);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 export default http;
