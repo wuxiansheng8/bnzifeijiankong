@@ -108,6 +108,7 @@ def test_summarize_candles_strictly_slices_24h_and_2h_windows():
 
 
 def test_quick_test_preserves_saved_api_format(tmp_path, temp_master_key):
+    import app.db as db_module
     from app.api import ai as ai_api
     from app.security import AESCipher
 
@@ -118,18 +119,22 @@ def test_quick_test_preserves_saved_api_format(tmp_path, temp_master_key):
     conn = sqlite3.connect(db_file)
     conn.row_factory = sqlite3.Row
     init_schema(conn, "admin", "$2b$12$dummyhash")
-    pid = AIProvidersRepository.create(
-        conn,
-        name="中转Responses",
-        base_url="https://relay.example.com/v1",
-        api_key_enc=k_enc,
-        api_key_nonce=k_nonce,
-        api_format="openai_responses",
-        model="gpt-5",
-        enable_web_search=True,
-        is_default=True,
-    )
-    conn.close()
+    orig_write_conn = db_module.write_connection
+    db_module.write_connection = conn
+    try:
+        pid = AIProvidersRepository.create(
+            name="中转Responses",
+            base_url="https://relay.example.com/v1",
+            api_key_enc=k_enc,
+            api_key_nonce=k_nonce,
+            api_format="openai_responses",
+            model="gpt-5",
+            enable_web_search=True,
+            is_default=True,
+        )
+    finally:
+        db_module.write_connection = orig_write_conn
+        conn.close()
 
     orig_db = ai_api.config.DB_PATH
     orig_key = ai_api.config.MASTER_KEY_PATH
@@ -155,44 +160,48 @@ def test_quick_test_preserves_saved_api_format(tmp_path, temp_master_key):
 
 
 def test_ai_providers_repo_crud_and_default_promotion(tmp_path):
+    import app.db as db_module
+
     db_file = str(tmp_path / "test_v6.db")
     conn = sqlite3.connect(db_file)
     conn.row_factory = sqlite3.Row
     init_schema(conn, "admin", "$2b$12$dummyhash")
+    orig_write_conn = db_module.write_connection
+    db_module.write_connection = conn
+    try:
+        # First provider automatically becomes default
+        id1 = AIProvidersRepository.create(
+            name="中转站A",
+            base_url="https://a.example.com/v1/",
+            api_key_enc=b"enc1",
+            api_key_nonce=b"n1",
+            api_format="auto",
+            model="gpt-5",
+            enable_web_search=True,
+            is_default=False,
+        )
+        id2 = AIProvidersRepository.create(
+            name="中转站B",
+            base_url="https://b.example.com/v1",
+            api_key_enc=b"enc2",
+            api_key_nonce=b"n2",
+            api_format="openai_responses",
+            model="gpt-5-search",
+            enable_web_search=True,
+            is_default=False,
+        )
+        items = AIProvidersRepository.list_all(conn)
+        assert len(items) == 2
+        assert items[0]["id"] == id1 and items[0]["is_default"] is True
+        assert items[0]["base_url"] == "https://a.example.com/v1"
 
-    # First provider automatically becomes default
-    id1 = AIProvidersRepository.create(
-        conn,
-        name="中转站A",
-        base_url="https://a.example.com/v1/",
-        api_key_enc=b"enc1",
-        api_key_nonce=b"n1",
-        api_format="auto",
-        model="gpt-5",
-        enable_web_search=True,
-        is_default=False,
-    )
-    id2 = AIProvidersRepository.create(
-        conn,
-        name="中转站B",
-        base_url="https://b.example.com/v1",
-        api_key_enc=b"enc2",
-        api_key_nonce=b"n2",
-        api_format="openai_responses",
-        model="gpt-5-search",
-        enable_web_search=True,
-        is_default=False,
-    )
-    items = AIProvidersRepository.list_all(conn)
-    assert len(items) == 2
-    assert items[0]["id"] == id1 and items[0]["is_default"] is True
-    assert items[0]["base_url"] == "https://a.example.com/v1"
+        # Switch default to B
+        assert AIProvidersRepository.set_default(id2) is True
+        assert AIProvidersRepository.get_default(conn)["id"] == id2
 
-    # Switch default to B
-    assert AIProvidersRepository.set_default(conn, id2) is True
-    assert AIProvidersRepository.get_default(conn)["id"] == id2
-
-    # Deleting default B promotes A back to default
-    assert AIProvidersRepository.delete(conn, id2) is True
-    assert AIProvidersRepository.get_default(conn)["id"] == id1
-    conn.close()
+        # Deleting default B promotes A back to default
+        assert AIProvidersRepository.delete(id2) is True
+        assert AIProvidersRepository.get_default(conn)["id"] == id1
+    finally:
+        db_module.write_connection = orig_write_conn
+        conn.close()

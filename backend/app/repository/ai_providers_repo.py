@@ -4,6 +4,7 @@ import sqlite3
 import time
 import uuid
 from typing import Dict, List, Optional
+import app.db as db_module
 
 
 class AIProvidersRepository:
@@ -56,7 +57,6 @@ class AIProvidersRepository:
 
     @staticmethod
     def create(
-        conn: sqlite3.Connection,
         name: str,
         base_url: str,
         api_key_enc: bytes,
@@ -67,6 +67,7 @@ class AIProvidersRepository:
         is_default: bool = False,
         custom_prompt: Optional[str] = None,
     ) -> str:
+        conn = db_module.write_connection
         provider_id = str(uuid.uuid4())
         now = int(time.time() * 1000)
 
@@ -105,7 +106,6 @@ class AIProvidersRepository:
 
     @staticmethod
     def update(
-        conn: sqlite3.Connection,
         provider_id: str,
         name: Optional[str] = None,
         base_url: Optional[str] = None,
@@ -118,6 +118,7 @@ class AIProvidersRepository:
         custom_prompt: Optional[str] = None,
         update_custom_prompt: bool = False,
     ) -> bool:
+        conn = db_module.write_connection
         now = int(time.time() * 1000)
         updates = ["updated_at = ?"]
         params: list = [now]
@@ -159,7 +160,8 @@ class AIProvidersRepository:
         return cur.rowcount > 0
 
     @staticmethod
-    def set_default(conn: sqlite3.Connection, provider_id: str) -> bool:
+    def set_default(provider_id: str) -> bool:
+        conn = db_module.write_connection
         exists = conn.execute("SELECT 1 FROM ai_providers WHERE id = ?", (provider_id,)).fetchone()
         if not exists:
             return False
@@ -173,7 +175,8 @@ class AIProvidersRepository:
         return True
 
     @staticmethod
-    def delete(conn: sqlite3.Connection, provider_id: str) -> bool:
+    def delete(provider_id: str) -> bool:
+        conn = db_module.write_connection
         row = conn.execute(
             "SELECT is_default FROM ai_providers WHERE id = ?", (provider_id,)
         ).fetchone()
