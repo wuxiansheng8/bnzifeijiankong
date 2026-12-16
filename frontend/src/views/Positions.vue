@@ -1,33 +1,33 @@
 <!-- 涨跌配色统一约定：正/多 = #16a34a（绿），负/空 = #ef4444（红） -->
 <template>
   <div class="positions-page">
-    <!-- 顶部 4 个核心指标卡 -->
+    <!-- 顶部 4 个核心指标卡（跟随当前选中账户动态联动） -->
     <section class="stats-grid">
       <StatCard
-        label="总权益"
-        :value="formatUsd(positionsStore.totalEquity)"
+        :label="selectedAccountId === 'all' ? '总权益' : '账户权益'"
+        :value="formatUsd(displayEquity)"
         unit="USDT"
       />
       <StatCard
         label="可用余额"
-        :value="formatUsd(positionsStore.totalAvailable)"
+        :value="formatUsd(displayAvailable)"
         unit="USDT"
       />
       <StatCard
-        label="总持仓价值"
-        :value="formatUsd(positionsStore.totalNotional)"
+        :label="selectedAccountId === 'all' ? '总持仓价值' : '持仓价值'"
+        :value="formatUsd(displayNotional)"
         unit="USDT"
       />
       <StatCard
-        label="总浮盈亏"
-        :value="formatSignedUsd(positionsStore.totalUnrealized)"
+        :label="selectedAccountId === 'all' ? '总浮盈亏' : '账户浮盈亏'"
+        :value="formatSignedUsd(displayUnrealized)"
         unit="USDT"
         :trend="unrealizedTrend"
-        :color="pnlColor(positionsStore.totalUnrealized)"
+        :color="pnlColor(displayUnrealized)"
       />
     </section>
 
-    <!-- 账户切换器 + 同步时间条 + 手动刷新 -->
+    <!-- 账户切换器（分账户余额小卡） + 同步时间条 + 手动刷新 -->
     <GlassCard title="账户视图">
       <template #extra>
         <div class="sync-bar">
@@ -44,29 +44,57 @@
         </div>
       </template>
 
-      <n-radio-group
-        v-model:value="selectedAccountId"
-        size="small"
-        class="account-radio-group"
-      >
-        <n-radio-button value="all">
-          <span class="account-option">全部账户</span>
-        </n-radio-button>
-        <n-radio-button
+      <div class="account-cards-grid" role="tablist" aria-label="账户视图切换">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="selectedAccountId === 'all'"
+          class="account-card"
+          :class="{ active: selectedAccountId === 'all' }"
+          @click="selectedAccountId = 'all'"
+        >
+          <div class="account-card-head">
+            <span class="account-card-name">全部账户</span>
+            <span class="account-card-count tabular">{{ positionsStore.accounts.length }} 个</span>
+          </div>
+          <div class="account-card-metrics tabular">
+            <span>权益 <b>{{ formatUsd(positionsStore.totalEquity) }}</b></span>
+            <span>可用 <b>{{ formatUsd(positionsStore.totalAvailable) }}</b></span>
+          </div>
+        </button>
+
+        <button
           v-for="acc in positionsStore.accounts"
           :key="acc.id"
-          :value="acc.id"
+          type="button"
+          role="tab"
+          :aria-selected="selectedAccountId === acc.id"
+          class="account-card"
+          :class="{ active: selectedAccountId === acc.id }"
+          @click="selectedAccountId = acc.id"
         >
-          <span class="account-option">
+          <div class="account-card-head">
+            <span class="account-option">
+              <span
+                class="status-dot"
+                :class="{ 'status-dot--err': Boolean(acc.last_error) || isAccountStale(acc.last_sync_at) }"
+                aria-hidden="true"
+              />
+              <span class="account-card-name">{{ acc.label }}</span>
+            </span>
             <span
-              class="status-dot"
-              :class="{ 'status-dot--err': Boolean(acc.last_error) || isAccountStale(acc.last_sync_at) }"
-              aria-hidden="true"
-            />
-            <span>{{ acc.label }}</span>
-          </span>
-        </n-radio-button>
-      </n-radio-group>
+              class="account-card-pnl tabular"
+              :style="{ color: pnlColor(acc.total_unrealized_profit) }"
+            >
+              {{ formatSignedUsd(acc.total_unrealized_profit) }}
+            </span>
+          </div>
+          <div class="account-card-metrics tabular">
+            <span>权益 <b>{{ formatUsd(acc.total_margin_balance) }}</b></span>
+            <span>可用 <b>{{ formatUsd(acc.available_balance) }}</b></span>
+          </div>
+        </button>
+      </div>
 
       <n-alert
         v-if="visibleAccountWarnings.length > 0"
@@ -590,8 +618,6 @@ import {
   NInput,
   NModal,
   NPopconfirm,
-  NRadioButton,
-  NRadioGroup,
   useMessage,
 } from 'naive-ui'
 import GlassCard from '@/components/GlassCard.vue'
@@ -696,9 +722,35 @@ const visibleAccountWarnings = computed<string[]>(() => {
   return warnings
 })
 
+const activeAccounts = computed(() =>
+  selectedAccountId.value === 'all'
+    ? positionsStore.accounts
+    : positionsStore.accounts.filter((a) => a.id === selectedAccountId.value),
+)
+
+const displayEquity = computed<number>(() =>
+  activeAccounts.value.reduce((sum, acc) => sum + acc.total_margin_balance, 0),
+)
+
+const displayAvailable = computed<number>(() =>
+  activeAccounts.value.reduce((sum, acc) => sum + acc.available_balance, 0),
+)
+
+const displayNotional = computed<number>(() =>
+  activeAccounts.value.reduce(
+    (sum, acc) =>
+      sum + acc.positions.reduce((pSum, pos) => pSum + Math.abs(pos.notional), 0),
+    0,
+  ),
+)
+
+const displayUnrealized = computed<number>(() =>
+  activeAccounts.value.reduce((sum, acc) => sum + acc.total_unrealized_profit, 0),
+)
+
 const unrealizedTrend = computed<'up' | 'down' | 'flat'>(() => {
-  if (positionsStore.totalUnrealized > 0) return 'up'
-  if (positionsStore.totalUnrealized < 0) return 'down'
+  if (displayUnrealized.value > 0) return 'up'
+  if (displayUnrealized.value < 0) return 'down'
   return 'flat'
 })
 
@@ -1323,9 +1375,72 @@ onUnmounted(() => {
   color: var(--text-2);
 }
 
-.account-radio-group {
+.account-cards-grid {
   display: flex;
   flex-wrap: wrap;
+  gap: 10px;
+}
+
+.account-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 196px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--glass-border);
+  background: rgba(148, 163, 184, 0.06);
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.account-card:hover {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.06);
+}
+
+.account-card.active {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.2);
+}
+
+.account-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.account-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.account-card-count {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.account-card-pnl {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.account-card-metrics {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.account-card-metrics b {
+  color: var(--text-1);
+  font-weight: 600;
 }
 
 .account-option {

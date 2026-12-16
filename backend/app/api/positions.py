@@ -68,8 +68,8 @@ async def get_positions(
                 logger.warning(f"On-demand positions refresh error: {e}")
 
     with get_read_conn(config.DB_PATH) as conn:
-        # Get all accounts
-        accounts = AccountsRepository.list_all(conn)
+        # Use get_enabled (ORDER BY created_at ASC) to match WS broadcast order and prevent UI jumping
+        accounts = AccountsRepository.get_enabled(conn)
         
         # Get all balances
         balances = {b["account_id"]: b for b in AccountBalanceRepository.get_all_balances(conn)}
