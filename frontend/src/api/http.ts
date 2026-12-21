@@ -274,6 +274,13 @@ export interface PriceMarketItem {
   interval_hours: number;
   base_price: number | null;
   change_pct: number | null;
+  daily_changes?: Array<number | null>;
+}
+
+export interface PriceDailyColumn {
+  key: string;
+  label: string;
+  anchor_ts: number;
 }
 
 export interface PriceOverviewResponse {
@@ -281,6 +288,8 @@ export interface PriceOverviewResponse {
   items: PriceMarketItem[];
   config: PriceAlertConfig;
   window_minutes: number;
+  mode?: 'rolling' | 'daily';
+  daily_columns?: PriceDailyColumn[];
   updated_at: number;
 }
 
@@ -513,10 +522,19 @@ export const api = {
     return http.delete<{ success: boolean; dismissed: number }>('/alerts/triggered').then((r) => r.data);
   },
 
-  async priceAlertsOverview(windowMinutes?: number): Promise<PriceOverviewResponse> {
+  async priceAlertsOverview(
+    windowMinutes?: number,
+    mode: 'rolling' | 'daily' = 'rolling',
+  ): Promise<PriceOverviewResponse> {
+    const params: Record<string, string | number> = {};
+    if (mode === 'daily') {
+      params.mode = 'daily';
+    } else if (typeof windowMinutes === 'number') {
+      params.window = windowMinutes;
+    }
     return http
       .get<PriceOverviewResponse>('/price-alerts/overview', {
-        params: typeof windowMinutes === 'number' ? { window: windowMinutes } : undefined,
+        params: Object.keys(params).length > 0 ? params : undefined,
       })
       .then((r) => r.data);
   },

@@ -1,6 +1,6 @@
 import sqlite3
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 from loguru import logger
 import app.db as db_module
 
@@ -60,6 +60,37 @@ class FundingRepository:
         """, (symbol, cutoff_ts))
         
         return [dict(row) for row in cursor.fetchall()]
+
+    @staticmethod
+    def get_mark_snapshot_near(
+        conn: sqlite3.Connection,
+        target_ts_ms: int,
+        tolerance_before_ms: int = 6 * 60 * 1000,
+        tolerance_after_ms: int = 10 * 60 * 1000,
+    ) -> Dict[str, float]:
+        """
+        Fetch the mark price closest to `target_ts_ms` for every symbol in `funding_history`.
+        Uses the `idx_fh_ts` index so only a narrow ~16-minute slice is scanned (<5ms).
+        """
+        lo = int(target_ts_ms) - int(tolerance_before_ms)
+        hi = int(target_ts_ms) + int(tolerance_after_ms)
+        cursor = conn.execute(
+            """
+            SELECT symbol, mark, ts
+            FROM funding_history
+            WHERE ts >= ? AND ts <= ? AND mark IS NOT NULL AND mark > 0
+            """,
+            (lo, hi),
+        )
+        best: Dict[str, tuple[int, float]] = {}
+        for row in cursor:
+            sym = row[0]
+            mark = float(row[1])
+            dist = abs(int(row[2]) - int(target_ts_ms))
+            prev = best.get(sym)
+            if prev is None or dist < prev[0]:
+                best[sym] = (dist, mark)
+        return {sym: val[1] for sym, val in best.items()}
     
     @staticmethod
     def cleanup_old(days: int = 7):

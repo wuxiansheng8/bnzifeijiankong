@@ -8,6 +8,7 @@ import { useFavoritesStore } from '@/stores/favorites'
 import {
   api,
   type PriceAlertConfig,
+  type PriceDailyColumn,
   type PriceMarketItem,
   type PriceTriggeredItem,
 } from '@/api/http'
@@ -25,16 +26,35 @@ const alertConfig = ref<PriceAlertConfig>({
 })
 
 const selectedWindow = ref<number | null>(null)
+const viewMode = ref<'rolling' | 'daily'>('rolling')
+const dailyColumns = ref<PriceDailyColumn[]>([])
+const FALLBACK_DAILY_COLUMNS: PriceDailyColumn[] = [
+  { key: 'd0', label: '今日(08:00)', anchor_ts: 0 },
+  { key: 'd1', label: '前1日', anchor_ts: 0 },
+  { key: 'd2', label: '前2日', anchor_ts: 0 },
+  { key: 'd3', label: '前3日', anchor_ts: 0 },
+  { key: 'd4', label: '前4日', anchor_ts: 0 },
+]
+const displayDailyColumns = computed<PriceDailyColumn[]>(() =>
+  dailyColumns.value.length > 0 ? dailyColumns.value : FALLBACK_DAILY_COLUMNS,
+)
+const dailySortIdx = ref<number>(0)
 const searchQuery = ref<string>('')
 const sortOrder = ref<'desc' | 'asc'>('desc') // desc=暴涨榜优先，asc=暴跌榜优先
 const showAll = ref<boolean>(false)
 const DEFAULT_VISIBLE = 50
 const clearing = ref<boolean>(false)
+let overviewReqSeq = 0
 
 const activeWindow = computed<number>(() => selectedWindow.value ?? alertConfig.value.window_minutes)
 
+const activeWindowLabel = computed<string>(() => {
+  const m = activeWindow.value
+  return m >= 60 && m % 60 === 0 ? `${m / 60}小时` : `${m}分钟`
+})
+
 const windowTabs = computed<{ minutes: number; label: string }[]>(() => {
-  const presets = [5, 15, 30, 60]
+  const presets = [5, 15, 30, 60, 240, 720, 1440]
   const cfgWin = alertConfig.value.window_minutes
   const set = new Set<number>(presets)
   if (cfgWin > 0) set.add(cfgWin)
@@ -42,9 +62,19 @@ const windowTabs = computed<{ minutes: number; label: string }[]>(() => {
     .sort((a, b) => a - b)
     .map((m) => ({
       minutes: m,
-      label: m >= 60 && m % 60 === 0 ? `${m / 60} 小时` : `${m} 分钟`,
+      label: m >= 60 && m % 60 === 0 ? `${m / 60}小时` : `${m}分钟`,
     }))
 })
+
+function itemSortMetric(item: PriceMarketItem): number | null {
+  if (viewMode.value === 'daily') {
+    const val = item.daily_changes?.[dailySortIdx.value]
+    return typeof val === 'number' && Number.isFinite(val) ? val : null
+  }
+  return typeof item.change_pct === 'number' && Number.isFinite(item.change_pct)
+    ? item.change_pct
+    : null
+}
 
 const filteredItems = computed<PriceMarketItem[]>(() => {
   const q = searchQuery.value.trim().toUpperCase()
@@ -56,14 +86,12 @@ const filteredItems = computed<PriceMarketItem[]>(() => {
     const aFav = favoritesStore.isFavorite(a.symbol) ? 1 : 0
     const bFav = favoritesStore.isFavorite(b.symbol) ? 1 : 0
     if (aFav !== bFav) return bFav - aFav
-    const aHas = typeof a.change_pct === 'number' && Number.isFinite(a.change_pct)
-    const bHas = typeof b.change_pct === 'number' && Number.isFinite(b.change_pct)
-    if (aHas && !bHas) return -1
-    if (!aHas && bHas) return 1
-    if (!aHas && !bHas) return a.symbol.localeCompare(b.symbol)
-    const av = a.change_pct as number
-    const bv = b.change_pct as number
-    return sortOrder.value === 'desc' ? bv - av : av - bv
+    const av = itemSortMetric(a)
+    const bv = itemSortMetric(b)
+    if (av !== null && bv === null) return -1
+    if (av === null && bv !== null) return 1
+    if (av === null && bv === null) return a.symbol.localeCompare(b.symbol)
+    return sortOrder.value === 'desc' ? (bv as number) - (av as number) : (av as number) - (bv as number)
   })
 })
 
@@ -91,13 +119,31 @@ function toggleSort(): void {
   sortOrder.value = sortOrder.value === 'desc' ? 'asc' : 'desc'
 }
 
+function toggleDailySort(idx: number): void {
+  if (dailySortIdx.value === idx) {
+    sortOrder.value = sortOrder.value === 'desc' ? 'asc' : 'desc'
+  } else {
+    dailySortIdx.value = idx
+    sortOrder.value = 'desc'
+  }
+}
+
 function selectWindow(minutes: number): void {
+  viewMode.value = 'rolling'
   selectedWindow.value = minutes
   void fetchOverview()
 }
 
-function formatPct(val: number | null | undefined): string {
-  if (typeof val !== 'number' || !Number.isFinite(val)) return '采集中'
+function selectDailyMode(): void {
+  if (viewMode.value === 'daily') return
+  viewMode.value = 'daily'
+  dailySortIdx.value = 0
+  sortOrder.value = 'desc'
+  void fetchOverview()
+}
+
+function formatPct(val: number | null | undefined, emptyText = '采集中'): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return emptyText
   const sign = val > 0 ? '+' : ''
   return `${sign}${val.toFixed(2)}%`
 }
@@ -122,10 +168,17 @@ function formatTime(ts: number): string {
 }
 
 async function fetchOverview(): Promise<void> {
+  const seq = ++overviewReqSeq
+  const reqMode = viewMode.value
+  const reqWin = selectedWindow.value ?? undefined
   try {
-    const res = await api.priceAlertsOverview(selectedWindow.value ?? undefined)
+    const res = await api.priceAlertsOverview(reqWin, reqMode)
+    if (seq !== overviewReqSeq) return
     triggered.value = Array.isArray(res.triggered) ? res.triggered : []
     marketItems.value = Array.isArray(res.items) ? res.items : []
+    if (reqMode === 'daily') {
+      dailyColumns.value = Array.isArray(res.daily_columns) ? res.daily_columns : []
+    }
     if (res.config) {
       alertConfig.value = res.config
     }
@@ -254,19 +307,31 @@ onUnmounted(() => {
               :key="tab.minutes"
               type="button"
               role="tab"
-              :aria-selected="activeWindow === tab.minutes"
+              :aria-selected="viewMode === 'rolling' && activeWindow === tab.minutes"
               class="window-tab"
-              :class="{ active: activeWindow === tab.minutes }"
+              :class="{ active: viewMode === 'rolling' && activeWindow === tab.minutes }"
               @click="selectWindow(tab.minutes)"
             >
               {{ tab.label }}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="viewMode === 'daily'"
+              class="window-tab window-tab--daily"
+              :class="{ active: viewMode === 'daily' }"
+              title="按每日北京时间 08:00 对比近 5 天各自相对前一日的涨跌幅"
+              @click="selectDailyMode"
+            >
+              日线(5日)
             </button>
           </div>
         </div>
       </template>
 
       <div class="price-table">
-        <div class="price-head">
+        <!-- 1. 滚动时间窗口表头 -->
+        <div v-if="viewMode === 'rolling'" class="price-head">
           <span>交易对</span>
           <button
             type="button"
@@ -274,11 +339,33 @@ onUnmounted(() => {
             :title="sortOrder === 'desc' ? '当前暴涨榜优先，点击切换暴跌榜优先' : '当前暴跌榜优先，点击切换暴涨榜优先'"
             @click="toggleSort"
           >
-            <span>{{ activeWindow }}分钟涨跌幅</span>
+            <span>{{ activeWindowLabel }}涨跌幅</span>
             <span class="sort-indicator" aria-hidden="true">{{ sortOrder === 'desc' ? '↓' : '↑' }}</span>
           </button>
           <span class="align-right">当前标记价</span>
-          <span class="align-right col-base">{{ activeWindow }}分钟前价</span>
+          <span class="align-right col-base">{{ activeWindowLabel }}前价</span>
+          <span class="align-right col-rate">当前费率</span>
+          <span class="align-right col-ai">AI</span>
+        </div>
+
+        <!-- 2. 日线(5日 · 08:00) 矩阵表头 -->
+        <div v-else class="price-head price-head--daily">
+          <span>交易对</span>
+          <button
+            v-for="(col, idx) in displayDailyColumns"
+            :key="col.key"
+            type="button"
+            class="sort-head-btn align-right"
+            :class="{ 'col-daily-old': idx >= 2 }"
+            :title="`按 ${col.label} 涨跌幅排序`"
+            @click="toggleDailySort(idx)"
+          >
+            <span>{{ col.label }}</span>
+            <span v-if="dailySortIdx === idx" class="sort-indicator" aria-hidden="true">
+              {{ sortOrder === 'desc' ? '↓' : '↑' }}
+            </span>
+          </button>
+          <span class="align-right">当前标记价</span>
           <span class="align-right col-rate">当前费率</span>
           <span class="align-right col-ai">AI</span>
         </div>
@@ -287,43 +374,91 @@ onUnmounted(() => {
           {{ searchQuery.trim() ? `未找到匹配 "${searchQuery.trim()}" 的交易对` : '暂无数据' }}
         </div>
 
-        <div
-          v-for="item in visibleItems"
-          :key="item.symbol"
-          class="price-row"
-          :class="{ 'is-favorite': favoritesStore.isFavorite(item.symbol) }"
-          @click="openDrawer(item.symbol)"
-        >
-          <span class="symbol-with-star">
-            <button
-              type="button"
-              class="star-btn"
-              :class="{ active: favoritesStore.isFavorite(item.symbol) }"
-              :title="favoritesStore.isFavorite(item.symbol) ? '取消置顶收藏' : '星标置顶（资费监控与价格异动同步）'"
-              :aria-label="favoritesStore.isFavorite(item.symbol) ? `取消收藏 ${item.symbol}` : `收藏 ${item.symbol}`"
-              @click.stop="favoritesStore.toggle(item.symbol)"
+        <!-- 滚动模式行 -->
+        <template v-if="viewMode === 'rolling'">
+          <div
+            v-for="item in visibleItems"
+            :key="item.symbol"
+            class="price-row"
+            :class="{ 'is-favorite': favoritesStore.isFavorite(item.symbol) }"
+            @click="openDrawer(item.symbol)"
+          >
+            <span class="symbol-with-star">
+              <button
+                type="button"
+                class="star-btn"
+                :class="{ active: favoritesStore.isFavorite(item.symbol) }"
+                :title="favoritesStore.isFavorite(item.symbol) ? '取消置顶收藏' : '星标置顶（资费监控与价格异动同步）'"
+                :aria-label="favoritesStore.isFavorite(item.symbol) ? `取消收藏 ${item.symbol}` : `收藏 ${item.symbol}`"
+                @click.stop="favoritesStore.toggle(item.symbol)"
+              >
+                {{ favoritesStore.isFavorite(item.symbol) ? '★' : '☆' }}
+              </button>
+              <span class="mono-bold">{{ item.symbol }}</span>
+            </span>
+            <span class="num-cell align-right" :class="pctClass(item.change_pct)">
+              {{ formatPct(item.change_pct) }}
+            </span>
+            <span class="num-cell align-right">{{ formatPrice(item.mark) }}</span>
+            <span class="num-cell align-right col-base muted-cell">{{ formatPrice(item.base_price) }}</span>
+            <span class="num-cell align-right col-rate muted-cell">{{ item.rate.toFixed(4) }}%</span>
+            <span class="align-right col-ai">
+              <button
+                type="button"
+                class="ai-row-btn"
+                title="调用 AI 联网分析异动原因与七大所量价"
+                @click.stop="openAiModal(item.symbol)"
+              >
+                AI
+              </button>
+            </span>
+          </div>
+        </template>
+
+        <!-- 日线(5日 · 08:00) 矩阵行 -->
+        <template v-else>
+          <div
+            v-for="item in visibleItems"
+            :key="item.symbol"
+            class="price-row price-row--daily"
+            :class="{ 'is-favorite': favoritesStore.isFavorite(item.symbol) }"
+            @click="openDrawer(item.symbol)"
+          >
+            <span class="symbol-with-star">
+              <button
+                type="button"
+                class="star-btn"
+                :class="{ active: favoritesStore.isFavorite(item.symbol) }"
+                :title="favoritesStore.isFavorite(item.symbol) ? '取消置顶收藏' : '星标置顶（资费监控与价格异动同步）'"
+                :aria-label="favoritesStore.isFavorite(item.symbol) ? `取消收藏 ${item.symbol}` : `收藏 ${item.symbol}`"
+                @click.stop="favoritesStore.toggle(item.symbol)"
+              >
+                {{ favoritesStore.isFavorite(item.symbol) ? '★' : '☆' }}
+              </button>
+              <span class="mono-bold">{{ item.symbol }}</span>
+            </span>
+            <span
+              v-for="(col, idx) in displayDailyColumns"
+              :key="col.key"
+              class="num-cell align-right"
+              :class="[pctClass(item.daily_changes?.[idx]), { 'col-daily-old': idx >= 2 }]"
             >
-              {{ favoritesStore.isFavorite(item.symbol) ? '★' : '☆' }}
-            </button>
-            <span class="mono-bold">{{ item.symbol }}</span>
-          </span>
-          <span class="num-cell align-right" :class="pctClass(item.change_pct)">
-            {{ formatPct(item.change_pct) }}
-          </span>
-          <span class="num-cell align-right">{{ formatPrice(item.mark) }}</span>
-          <span class="num-cell align-right col-base muted-cell">{{ formatPrice(item.base_price) }}</span>
-          <span class="num-cell align-right col-rate muted-cell">{{ item.rate.toFixed(4) }}%</span>
-          <span class="align-right col-ai">
-            <button
-              type="button"
-              class="ai-row-btn"
-              title="调用 AI 联网分析异动原因与六大所量价"
-              @click.stop="openAiModal(item.symbol)"
-            >
-              AI
-            </button>
-          </span>
-        </div>
+              {{ formatPct(item.daily_changes?.[idx], '—') }}
+            </span>
+            <span class="num-cell align-right">{{ formatPrice(item.mark) }}</span>
+            <span class="num-cell align-right col-rate muted-cell">{{ item.rate.toFixed(4) }}%</span>
+            <span class="align-right col-ai">
+              <button
+                type="button"
+                class="ai-row-btn"
+                title="调用 AI 联网分析异动原因与七大所量价"
+                @click.stop="openAiModal(item.symbol)"
+              >
+                AI
+              </button>
+            </span>
+          </div>
+        </template>
       </div>
 
       <div v-if="filteredItems.length > DEFAULT_VISIBLE" class="expand-bar">
@@ -334,7 +469,11 @@ onUnmounted(() => {
     </GlassCard>
 
     <SymbolHistoryDrawer v-model:show="drawerOpen" :symbol="activeSymbol" />
-    <AiAnalysisModal v-model:show="aiModalOpen" :symbol="aiSymbol" :window-minutes="activeWindow" />
+    <AiAnalysisModal
+      v-model:show="aiModalOpen"
+      :symbol="aiSymbol"
+      :window-minutes="viewMode === 'rolling' && activeWindow <= 60 ? activeWindow : 60"
+    />
   </div>
 </template>
 
@@ -566,6 +705,12 @@ onUnmounted(() => {
   padding: 8px 10px;
 }
 
+.price-head--daily,
+.price-row--daily {
+  grid-template-columns: 1.35fr 0.95fr 0.78fr 0.78fr 0.78fr 0.78fr 0.95fr 0.75fr 44px;
+  gap: 8px;
+}
+
 .price-head {
   position: sticky;
   top: 0;
@@ -711,8 +856,14 @@ onUnmounted(() => {
     grid-template-columns: 1.3fr 1fr 1fr 42px;
   }
 
+  .price-head--daily,
+  .price-row--daily {
+    grid-template-columns: 1.2fr 0.9fr 0.8fr 0.85fr 40px;
+  }
+
   .col-base,
-  .col-rate {
+  .col-rate,
+  .col-daily-old {
     display: none;
   }
 }

@@ -144,3 +144,82 @@ async def test_price_evaluator_triggers_cooldown_and_dismiss(temp_db):
         price_api.config.DB_PATH = original_api_db
         db_module.write_connection.close()
         db_module.write_connection = original_conn
+
+
+def test_compute_daily_anchors_bjt_before_and_after_8am():
+    from datetime import datetime, timezone, timedelta
+    from app.api.price_alerts import compute_daily_anchors_bjt
+
+    bjt = timezone(timedelta(hours=8))
+
+    # Before 08:00 BJT (2026-12-22 02:39): anchor_0 is 12-21 08:00, prior labels 12-20..12-17
+    t_before = int(datetime(2026, 12, 22, 2, 39, tzinfo=bjt).timestamp() * 1000)
+    anchors_before = compute_daily_anchors_bjt(t_before, days=5)
+    assert [lbl for lbl, _ in anchors_before] == ["今日(08:00)", "12-20", "12-19", "12-18", "12-17"]
+    assert anchors_before[0][1] == int(datetime(2026, 12, 21, 8, 0, tzinfo=bjt).timestamp() * 1000)
+
+    # After 08:00 BJT (2026-12-22 14:00): anchor_0 is 12-22 08:00, prior labels 12-21..12-18
+    t_after = int(datetime(2026, 12, 22, 14, 0, tzinfo=bjt).timestamp() * 1000)
+    anchors_after = compute_daily_anchors_bjt(t_after, days=5)
+    assert [lbl for lbl, _ in anchors_after] == ["今日(08:00)", "12-21", "12-20", "12-19", "12-18"]
+    assert anchors_after[0][1] == int(datetime(2026, 12, 22, 8, 0, tzinfo=bjt).timestamp() * 1000)
+
+
+@pytest.mark.asyncio
+async def test_price_alerts_daily_5d_and_long_rolling_from_db(tmp_path):
+    import sqlite3
+    import time
+    import app.db as db_module
+    from app.db import init_schema
+    from app.api import price_alerts as price_api
+    from app.repository.funding_repo import FundingRepository
+    from app.services.registry import registry
+
+    db_file = str(tmp_path / "test_daily_5d.db")
+    conn = sqlite3.connect(db_file)
+    conn.row_factory = sqlite3.Row
+    init_schema(conn, "admin", "$2b$12$dummyhash")
+
+    original_conn = db_module.write_connection
+    original_api_db = price_api.config.DB_PATH
+    db_module.write_connection = conn
+    price_api.config.DB_PATH = db_file
+    price_api._rolling_db_cache.clear()
+    price_api._daily_anchor_cache = None
+
+    try:
+        now_ms = int(time.time() * 1000)
+        anchors = price_api.compute_daily_anchors_bjt(now_ms, days=5)
+        # Seed 08:00 snapshots for HOMEUSDT across all 5 anchors: 1.0 -> 1.1 -> 1.21 -> 1.0 -> 2.0 (live 2.2)
+        anchor_prices = [2.0, 1.0, 1.21, 1.1, 1.0]
+        for (_, ts_ms), px in zip(anchors, anchor_prices):
+            FundingRepository.insert_snapshot("HOMEUSDT", 0.005, 4, ts_ms + 30_000, mark=px)
+
+        # Also seed a 12h-ago snapshot for rolling 12h test
+        FundingRepository.insert_snapshot("HOMEUSDT", 0.005, 4, now_ms - 12 * 3600_000 + 20_000, mark=1.6)
+        registry.update("HOMEUSDT", 0.005, 2.2, now_ms + 3600_000, 4)
+
+        # 1) Daily 5-day mode
+        ov_daily = await price_api.get_price_alerts_overview(mode="daily", username="admin")
+        assert ov_daily["mode"] == "daily"
+        assert len(ov_daily["daily_columns"]) == 5
+        home_daily = next(it for it in ov_daily["items"] if it["symbol"] == "HOMEUSDT")
+        # d0: 2.2 vs 2.0 = +10%, d1: 2.0 vs 1.0 = +100%, d2: 1.0 vs 1.21 ≈ -17.36%, d3: 1.21 vs 1.1 = +10%, d4: 1.1 vs 1.0 = +10%
+        assert home_daily["daily_changes"][0] == pytest.approx(10.0, abs=0.01)
+        assert home_daily["daily_changes"][1] == pytest.approx(100.0, abs=0.01)
+        assert home_daily["daily_changes"][2] == pytest.approx(-17.3554, abs=0.01)
+        assert home_daily["daily_changes"][3] == pytest.approx(10.0, abs=0.01)
+        assert home_daily["daily_changes"][4] == pytest.approx(10.0, abs=0.01)
+
+        # 2) Rolling 12h mode (720m -> exceeds RAM retention -> uses indexed DB slice)
+        ov_12h = await price_api.get_price_alerts_overview(window=720, mode="rolling", username="admin")
+        assert ov_12h["mode"] == "rolling"
+        home_12h = next(it for it in ov_12h["items"] if it["symbol"] == "HOMEUSDT")
+        assert home_12h["base_price"] == pytest.approx(1.6, abs=0.001)
+        assert home_12h["change_pct"] == pytest.approx(37.5, abs=0.01)
+    finally:
+        price_api._rolling_db_cache.clear()
+        price_api._daily_anchor_cache = None
+        price_api.config.DB_PATH = original_api_db
+        conn.close()
+        db_module.write_connection = original_conn
