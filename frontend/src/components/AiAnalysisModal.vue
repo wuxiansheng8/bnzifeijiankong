@@ -246,7 +246,7 @@ onUnmounted(() => {
       <section class="ai-section-card">
         <div class="ai-section-head">
           <span class="ai-section-title">各大所实时现货 / 合约成交对比（每 30 分钟 K 线汇总）</span>
-          <span v-if="collectingIntel" class="ai-status-hint">正在并发拉取 6 大所实时数据...</span>
+          <span v-if="collectingIntel" class="ai-status-hint">正在并发拉取 7 大所实时数据...</span>
         </div>
 
         <n-spin :show="collectingIntel && !intel">
@@ -352,7 +352,7 @@ onUnmounted(() => {
           {{ errorMsg }}
         </div>
         <div v-else-if="!reportText && streaming" class="ai-thinking-box">
-          {{ collectingIntel ? '正在汇总 6 大所每 30 分钟 K 线与主动买卖数据...' : 'AI 正在联网检索近 24 小时消息并结合量价数据进行分析...' }}
+          {{ collectingIntel ? '正在汇总 7 大所每 30 分钟 K 线与主动买卖数据...' : 'AI 正在联网检索近 24 小时消息并结合量价数据进行分析...' }}
         </div>
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div v-else class="ai-markdown-body" v-html="renderedReportHtml" />

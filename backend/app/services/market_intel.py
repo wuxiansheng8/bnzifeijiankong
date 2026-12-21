@@ -169,6 +169,8 @@ async def _fetch_binance(
                 candles.append({
                     "ts": _align_30m_ts(int(k[0])),
                     "o": float(k[1]),
+                    "h": float(k[2]),
+                    "l": float(k[3]),
                     "c": float(k[4]),
                     "vol": qvol,
                     "buy": bvol,
@@ -318,6 +320,58 @@ async def _fetch_upbit(
     spot = await _one(f"KRW-{base}", krw_rate)
     if spot[0] == "unlisted":
         spot = await _one(f"USDT-{base}", 1.0)
+    return spot, ("unlisted", None, None)
+
+
+async def _fetch_bithumb(
+    client: httpx.AsyncClient, fut_sym: str, base: str
+) -> Tuple[ChannelResult, ChannelResult]:
+    """Bithumb is Spot-only (v1 Open API `/v1/candles/minutes/30`, KRW-BASE preferred)."""
+    krw_rate = 1400.0
+    try:
+        tr = await client.get("https://api.bithumb.com/v1/ticker", params={"markets": "KRW-USDT"})
+        if tr.status_code == 200:
+            tdata = tr.json()
+            if isinstance(tdata, list) and tdata and float(tdata[0].get("trade_price", 0)) > 0:
+                krw_rate = float(tdata[0]["trade_price"])
+    except Exception:
+        pass
+
+    async def _one(market: str, div_rate: float) -> ChannelResult:
+        try:
+            r = await client.get(
+                "https://api.bithumb.com/v1/candles/minutes/30",
+                params={"market": market, "count": str(KLINE_LIMIT)},
+            )
+            if r.status_code == 404:
+                return ("unlisted", None, None)
+            if r.status_code == 400:
+                text_l = r.text.lower()
+                if "not_found" in text_l or "code" in text_l or "market" in text_l:
+                    return ("unlisted", None, None)
+                return ("error", None, "HTTP 400")
+            if r.status_code >= 400:
+                return ("error", None, f"HTTP {r.status_code}")
+            rows = r.json()
+            if not isinstance(rows, list) or not rows:
+                return ("unlisted", None, None)
+            candles = []
+            for k in rows:
+                dt_str = k.get("candle_date_time_utc")
+                if not dt_str:
+                    continue
+                dt = datetime.fromisoformat(dt_str).replace(tzinfo=timezone.utc)
+                ts_ms = _align_30m_ts(int(dt.timestamp() * 1000))
+                o = float(k.get("opening_price", 0)) / div_rate
+                c = float(k.get("trade_price", 0)) / div_rate
+                vol = float(k.get("candle_acc_trade_price", 0)) / div_rate
+                candles.append({"ts": ts_ms, "o": o, "c": c, "vol": vol})
+            summary = _summarize_candles(candles)
+            return ("ok", summary, None) if summary else ("unlisted", None, None)
+        except Exception as e:
+            return ("error", None, _err_reason(e))
+
+    spot = await _one(f"KRW-{base}", krw_rate)
     return spot, ("unlisted", None, None)
 
 
@@ -491,6 +545,7 @@ async def collect_market_intel(symbol: str, window_minutes: int = 60) -> Dict[st
         ("okx", "OKX", _fetch_okx),
         ("bybit", "Bybit", _fetch_bybit),
         ("upbit", "Upbit", _fetch_upbit),
+        ("bithumb", "Bithumb", _fetch_bithumb),
         ("bitget", "Bitget", _fetch_bitget),
         ("gate", "Gate", _fetch_gate),
     ]
@@ -509,6 +564,7 @@ async def collect_market_intel(symbol: str, window_minutes: int = 60) -> Dict[st
     unlisted: List[str] = []
     failed_exchanges: List[Dict[str, str]] = []
     timeline_map: Dict[int, Dict[str, Any]] = {}
+    bn_fut_candles: List[Dict[str, float]] = []
 
     for (key, label, _), res in zip(exchanges_meta, results):
         if isinstance(res, Exception):
@@ -583,6 +639,8 @@ async def collect_market_intel(symbol: str, window_minutes: int = 60) -> Dict[st
                 if key == "binance" and "close" not in slot:
                     slot["close"] = c["c"]
         if fut_info:
+            if key == "binance":
+                bn_fut_candles = list(fut_info.get("candles") or [])
             for c in fut_info["candles"]:
                 slot = timeline_map.setdefault(c["ts"], {"ts": c["ts"], "exchanges": {}})
                 slot["exchanges"].setdefault(key, {})["fut"] = c["vol"]
@@ -590,6 +648,10 @@ async def collect_market_intel(symbol: str, window_minutes: int = 60) -> Dict[st
                     slot["exchanges"][key]["fut_net"] = c["net"]
                 if key == "binance":
                     slot["open"] = c["o"]
+                    if "h" in c:
+                        slot["high"] = c["h"]
+                    if "l" in c:
+                        slot["low"] = c["l"]
                     slot["close"] = c["c"]
                     slot["pct"] = round(((c["c"] - c["o"]) / c["o"]) * 100, 2) if c["o"] > 0 else 0.0
 
@@ -611,6 +673,37 @@ async def collect_market_intel(symbol: str, window_minutes: int = 60) -> Dict[st
     timeline = [timeline_map[ts] for ts in sorted(timeline_map.keys())][-KLINE_LIMIT:]
     bn_row = next((r for r in listed_rows if r["key"] == "binance"), None)
 
+    # Compute key 30m price levels (24h/6h high/low, 24h VWAP, peak-volume bar range) for support/resistance
+    price_levels: Optional[Dict[str, Any]] = None
+    if bn_fut_candles:
+        high_bar = max(bn_fut_candles, key=lambda c: c.get("h", c["c"]))
+        low_bar = min(bn_fut_candles, key=lambda c: c.get("l", c["c"]))
+        recent_6h = bn_fut_candles[-12:]
+        high_6h = max(c.get("h", c["c"]) for c in recent_6h)
+        low_6h = min(c.get("l", c["c"]) for c in recent_6h)
+        peak_bar = max(bn_fut_candles, key=lambda c: c.get("vol", 0.0))
+        tot_vol = sum(c.get("vol", 0.0) for c in bn_fut_candles)
+        vwap_24h = (
+            sum(((c.get("h", c["c"]) + c.get("l", c["c"]) + c["c"]) / 3.0) * c.get("vol", 0.0) for c in bn_fut_candles)
+            / tot_vol
+            if tot_vol > 0
+            else None
+        )
+        price_levels = {
+            "high_24h": high_bar.get("h", high_bar["c"]),
+            "high_24h_ts": high_bar["ts"],
+            "low_24h": low_bar.get("l", low_bar["c"]),
+            "low_24h_ts": low_bar["ts"],
+            "high_6h": high_6h,
+            "low_6h": low_6h,
+            "vwap_24h": vwap_24h,
+            "peak_vol_ts": peak_bar["ts"],
+            "peak_vol_low": peak_bar.get("l", peak_bar["c"]),
+            "peak_vol_high": peak_bar.get("h", peak_bar["c"]),
+            "peak_vol_close": peak_bar["c"],
+            "peak_vol_usd": peak_bar.get("vol", 0.0),
+        }
+
     return {
         "symbol": fut_sym,
         "base_asset": base,
@@ -629,6 +722,7 @@ async def collect_market_intel(symbol: str, window_minutes: int = 60) -> Dict[st
         "exchanges": listed_rows,
         "unlisted": unlisted,
         "failed_exchanges": failed_exchanges,
+        "price_levels": price_levels,
         "timeline_30m": timeline,
     }
 
@@ -655,7 +749,7 @@ def format_intel_for_prompt(intel: Dict[str, Any]) -> str:
         f"- 币安合约主动净流入：近 2h {bn_fut_2h} / 近 24h {bn_fut_24h}",
         f"- 币安现货主动净流入：近 2h {bn_spot_2h} / 近 24h {bn_spot_24h}",
         "",
-        "### 二、六大交易所现货 / 合约成交汇总（严格按近 24h / 近 2h 时间戳截取）",
+        "### 二、七大交易所现货 / 合约成交汇总（严格按近 24h / 近 2h 时间戳截取）",
         "| 交易所 | 现货 24h / 近 2h | 合约 24h / 近 2h | 合约/现货比 | 近 2h 放量倍数 | 24h 涨跌 |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
@@ -686,6 +780,22 @@ def format_intel_for_prompt(intel: Dict[str, Any]) -> str:
         failed_str = "、".join(f"{f['exchange']}({f['reason']})" for f in intel["failed_exchanges"])
         lines.append(f"暂时取数失败（不代表未上线）：{failed_str}")
 
+    pl = intel.get("price_levels")
+    if isinstance(pl, dict):
+        lines.append("")
+        lines.append("### 关键价位参考（币安合约 30m K 线，用于判断支撑与压力位）")
+        lines.append(
+            f"- 近 24h 最高价：{pl['high_24h']:g}（{_fmt_bjt_hhmm(pl['high_24h_ts'])}） / "
+            f"近 24h 最低价：{pl['low_24h']:g}（{_fmt_bjt_hhmm(pl['low_24h_ts'])}）"
+        )
+        lines.append(f"- 近 6h 区间：{pl['low_6h']:g} ~ {pl['high_6h']:g}")
+        if pl.get("vwap_24h"):
+            lines.append(f"- 近 24h 成交量加权均价 (VWAP)：{pl['vwap_24h']:.6g}")
+        lines.append(
+            f"- 24h 最大爆量 30m K 线（{_fmt_bjt_hhmm(pl['peak_vol_ts'])}，成交 {_fmt_usd(pl['peak_vol_usd'])}）："
+            f"区间 {pl['peak_vol_low']:g} ~ {pl['peak_vol_high']:g}，收盘 {pl['peak_vol_close']:g}"
+        )
+
     timeline = intel.get("timeline_30m") or []
     if timeline:
         recent_12 = timeline[-12:]
@@ -703,11 +813,17 @@ def format_intel_for_prompt(intel: Dict[str, Any]) -> str:
 
         lines.append("")
         lines.append("### 三、近 24 小时关键每 30 分钟分所量价明细（最近 6h 全量 + 更早 4 个爆量峰值）")
-        lines.append("| 时间(UTC+8) | 币安30m涨跌 | 币安合约量(净流) | 币安现货量(净流) | 其他所现货/合约亮点 |")
+        lines.append("| 时间(UTC+8) | 币安30m涨跌(低~高/收) | 币安合约量(净流) | 币安现货量(净流) | 其他所现货/合约亮点 |")
         lines.append("| :--- | :--- | :--- | :--- | :--- |")
         for slot in selected:
             t_str = _fmt_bjt_hhmm(slot["ts"])
-            pct_str = f"{slot['pct']:+.2f}%" if "pct" in slot else "—"
+            if "pct" in slot:
+                if "low" in slot and "high" in slot and "close" in slot:
+                    pct_str = f"{slot['pct']:+.2f}%({slot['low']:g}~{slot['high']:g}/{slot['close']:g})"
+                else:
+                    pct_str = f"{slot['pct']:+.2f}%"
+            else:
+                pct_str = "—"
             exs = slot.get("exchanges", {})
             bn = exs.get("binance", {})
             bn_fut = (
@@ -721,7 +837,14 @@ def format_intel_for_prompt(intel: Dict[str, Any]) -> str:
                 else "—"
             )
             others = []
-            for k, name in (("upbit", "Upbit"), ("gate", "Gate"), ("okx", "OKX"), ("bybit", "Bybit"), ("bitget", "Bitget")):
+            for k, name in (
+                ("upbit", "Upbit"),
+                ("bithumb", "Bithumb"),
+                ("gate", "Gate"),
+                ("okx", "OKX"),
+                ("bybit", "Bybit"),
+                ("bitget", "Bitget"),
+            ):
                 ev = exs.get(k)
                 if not ev:
                     continue

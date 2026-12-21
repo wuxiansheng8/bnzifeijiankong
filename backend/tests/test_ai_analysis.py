@@ -222,11 +222,47 @@ async def test_collect_market_intel_uses_real_price_window_get_change():
     price_window_store.record("GUAUSDT", 0.01433, now_ms)
 
     unlisted_pair = (("unlisted", None, None), ("unlisted", None, None))
+    bn_fut_ok = (
+        "ok",
+        {
+            "available": True,
+            "vol_24h": 5_000_000.0,
+            "vol_2h": 2_000_000.0,
+            "spike_ratio": 7.3,
+            "change_24h": -40.0,
+            "last_price": 0.01433,
+            "net_24h": -400_000.0,
+            "net_2h": -200_000.0,
+            "candles": [
+                {"ts": now_ms - 3600_000, "o": 0.024, "h": 0.0255, "l": 0.018, "c": 0.019, "vol": 3_000_000.0, "net": -150_000.0},
+                {"ts": now_ms - 1800_000, "o": 0.019, "h": 0.0195, "l": 0.0138, "c": 0.01433, "vol": 2_000_000.0, "net": -250_000.0},
+            ],
+        },
+        None,
+    )
+    bithumb_spot_ok = (
+        "ok",
+        {
+            "available": True,
+            "vol_24h": 800_000.0,
+            "vol_2h": 500_000.0,
+            "spike_ratio": 18.0,
+            "change_24h": -38.0,
+            "last_price": 0.0145,
+            "net_24h": None,
+            "net_2h": None,
+            "candles": [
+                {"ts": now_ms - 1800_000, "o": 0.019, "c": 0.0145, "vol": 500_000.0},
+            ],
+        },
+        None,
+    )
     with (
-        patch.object(mi_mod, "_fetch_binance", new=AsyncMock(return_value=unlisted_pair)),
+        patch.object(mi_mod, "_fetch_binance", new=AsyncMock(return_value=(("unlisted", None, None), bn_fut_ok))),
         patch.object(mi_mod, "_fetch_okx", new=AsyncMock(return_value=unlisted_pair)),
         patch.object(mi_mod, "_fetch_bybit", new=AsyncMock(return_value=unlisted_pair)),
         patch.object(mi_mod, "_fetch_upbit", new=AsyncMock(return_value=unlisted_pair)),
+        patch.object(mi_mod, "_fetch_bithumb", new=AsyncMock(return_value=(bithumb_spot_ok, ("unlisted", None, None)))),
         patch.object(mi_mod, "_fetch_bitget", new=AsyncMock(return_value=unlisted_pair)),
         patch.object(mi_mod, "_fetch_gate", new=AsyncMock(return_value=unlisted_pair)),
     ):
@@ -235,3 +271,10 @@ async def test_collect_market_intel_uses_real_price_window_get_change():
     assert intel["symbol"] == "GUAUSDT"
     assert intel["live"]["mark"] == 0.01433
     assert intel["live"]["window_change_pct"] == pytest.approx(-42.5, abs=0.1)
+    assert any(r["key"] == "bithumb" for r in intel["exchanges"])
+    assert intel["price_levels"]["high_24h"] == 0.0255
+    assert intel["price_levels"]["low_24h"] == 0.0138
+    prompt_txt = format_intel_for_prompt(intel)
+    assert "Bithumb" in prompt_txt
+    assert "关键价位参考" in prompt_txt
+    assert "VWAP" in prompt_txt
