@@ -14,6 +14,8 @@ class AlertMessage:
     funding_time: int
     created_at: int
     window_minutes: int = 0
+    window_label: str = ""
+    rule_key: str = ""
     base_price: float = 0.0
     current_price: float = 0.0
 

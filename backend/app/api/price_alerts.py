@@ -6,7 +6,6 @@ Supports:
 - 5-day 08:00 (UTC+8) daily comparison matrix (`mode=daily`), aligned to Binance 1D candle open.
 """
 
-from datetime import datetime, timedelta, timezone
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, Query
@@ -17,14 +16,18 @@ from app.db import execute_write, get_read_conn
 from app.repository.funding_repo import FundingRepository
 from app.repository.price_alerts_repo import PriceAlertsRepository
 from app.repository.settings_repo import SettingsRepository
-from app.services.price_window import normalize_price_alert_config, price_window_store
+from app.services.price_window import (
+    BJT,
+    DAILY_DAYS,
+    compute_daily_anchors_bjt,
+    format_price_window_label,
+    normalize_price_alert_config,
+    price_window_store,
+)
 from app.services.registry import registry
 
 router = APIRouter()
 config = load_settings()
-
-BJT = timezone(timedelta(hours=8))
-DAILY_DAYS = 5
 
 # Short TTL caches to avoid repeated SQLite scans during 5s frontend polling
 _ROLLING_DB_CACHE_TTL_SEC = 10.0
@@ -34,27 +37,6 @@ _DAILY_CACHE_TTL_SEC = 60.0
 _daily_anchor_cache: Optional[Tuple[int, float, List[Dict[str, Any]], List[Dict[str, float]]]] = None
 
 
-def compute_daily_anchors_bjt(now_ms: int, days: int = DAILY_DAYS) -> List[Tuple[str, int]]:
-    """
-    Compute `days` consecutive 08:00 (UTC+8) anchor timestamps ending at the most recent 08:00 <= now.
-    - Before 08:00 BJT (e.g. 12-22 02:39): anchor_0 is 12-21 08:00 -> col 0 is "今日(08:00)",
-      col 1 is "12-20" (12-21 08:00 vs 12-20 08:00), ..., col 4 is "12-17".
-    - At/after 08:00 BJT (e.g. 12-22 14:00): anchor_0 is 12-22 08:00 -> col 0 is "今日(08:00)",
-      col 1 is "12-21" (12-22 08:00 vs 12-21 08:00), ..., col 4 is "12-18".
-    Returns [(label, anchor_ts_ms), ...] of length `days`.
-    """
-    now_bjt = datetime.fromtimestamp(now_ms / 1000.0, tz=BJT)
-    today_8am = now_bjt.replace(hour=8, minute=0, second=0, microsecond=0)
-    anchor_0 = today_8am if now_bjt >= today_8am else (today_8am - timedelta(days=1))
-
-    anchors: List[Tuple[str, int]] = []
-    for k in range(days):
-        dt = anchor_0 - timedelta(days=k)
-        label = "今日(08:00)" if k == 0 else dt.strftime("%m-%d")
-        anchors.append((label, int(dt.timestamp() * 1000)))
-    return anchors
-
-
 def _get_rolling_db_snapshot(conn, window_minutes: int, now_ms: int) -> Dict[str, float]:
     now_mono = time.monotonic()
     cached = _rolling_db_cache.get(window_minutes)
@@ -62,7 +44,8 @@ def _get_rolling_db_snapshot(conn, window_minutes: int, now_ms: int) -> Dict[str
         return cached[1]
     target_ts = now_ms - window_minutes * 60 * 1000
     snap = FundingRepository.get_mark_snapshot_near(conn, target_ts)
-    _rolling_db_cache[window_minutes] = (now_mono, snap)
+    if snap:
+        _rolling_db_cache[window_minutes] = (now_mono, snap)
     return snap
 
 
@@ -86,7 +69,8 @@ def _get_daily_anchor_snapshots(
         for idx, (label, ts) in enumerate(anchors)
     ]
     snaps = [FundingRepository.get_mark_snapshot_near(conn, ts) for _, ts in anchors]
-    _daily_anchor_cache = (anchor_0_ts, now_mono, columns, snaps)
+    if any(snaps):
+        _daily_anchor_cache = (anchor_0_ts, now_mono, columns, snaps)
     return columns, snaps
 
 
@@ -119,7 +103,7 @@ async def get_price_alerts_overview(
         p_cfg = normalize_price_alert_config(settings.get("price_alert_config") if settings else None)
         triggered_rows = PriceAlertsRepository.get_triggered(conn)
 
-        active_window = window if window is not None else int(p_cfg["window_minutes"])
+        active_window = window if isinstance(window, int) else int(p_cfg["window_minutes"])
         now_ms = int(time.time() * 1000)
 
         daily_columns: Optional[List[Dict[str, Any]]] = None
@@ -147,10 +131,15 @@ async def get_price_alerts_overview(
             if base_price and base_price > 0
             else row["change_pct"]
         )
+        win_m = int(row["window_minutes"])
+        r_key = row.get("rule_key") or ("daily" if win_m <= 0 else f"m{win_m}")
+        r_mode = "daily" if r_key == "daily" or win_m <= 0 else "rolling"
         triggered.append({
             "symbol": sym,
             "direction": row["direction"],
-            "window_minutes": row["window_minutes"],
+            "rule_key": r_key,
+            "window_minutes": win_m,
+            "window_label": format_price_window_label(win_m, r_mode),
             "base_price": base_price,
             "trigger_price": row["trigger_price"],
             "current_price": live_mark,
@@ -237,8 +226,13 @@ async def clear_price_triggered(username: str = Depends(require_auth)):
 async def dismiss_price_triggered(
     symbol: str,
     direction: Optional[str] = Query(None),
+    rule_key: Optional[str] = Query(None),
     username: str = Depends(require_auth),
 ):
     """Dismiss a single triggered price alert from the active card."""
-    dismissed = await execute_write(PriceAlertsRepository.dismiss_one, symbol.upper(), direction)
+    norm_rule_key = rule_key if isinstance(rule_key, str) and rule_key else None
+    norm_dir = direction if isinstance(direction, str) and direction else None
+    dismissed = await execute_write(
+        PriceAlertsRepository.dismiss_one, symbol.upper(), norm_dir, norm_rule_key
+    )
     return {"success": True, "dismissed": dismissed}

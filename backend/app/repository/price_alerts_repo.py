@@ -37,15 +37,17 @@ class PriceAlertsRepository:
         change_pct: float,
         threshold: float,
         fired_at: int,
+        rule_key: str = "",
         auto_commit: bool = True,
     ) -> None:
+        resolved_key = rule_key or ("daily" if window_minutes <= 0 else f"m{int(window_minutes)}")
         db_module.write_connection.execute("""
             INSERT INTO price_alert_state (
-                symbol, direction, status, window_minutes,
+                symbol, direction, rule_key, status, window_minutes,
                 base_price, trigger_price, change_pct, threshold,
                 fired_at, dismissed_at, updated_at
-            ) VALUES (?, ?, 'triggered', ?, ?, ?, ?, ?, ?, NULL, ?)
-            ON CONFLICT(symbol, direction) DO UPDATE SET
+            ) VALUES (?, ?, ?, 'triggered', ?, ?, ?, ?, ?, ?, NULL, ?)
+            ON CONFLICT(symbol, direction, rule_key) DO UPDATE SET
                 status = 'triggered',
                 window_minutes = excluded.window_minutes,
                 base_price = excluded.base_price,
@@ -56,7 +58,7 @@ class PriceAlertsRepository:
                 dismissed_at = NULL,
                 updated_at = excluded.updated_at
         """, (
-            symbol, direction, window_minutes,
+            symbol, direction, resolved_key, window_minutes,
             base_price, trigger_price, change_pct, threshold,
             fired_at, fired_at,
         ))
@@ -64,20 +66,25 @@ class PriceAlertsRepository:
             db_module.write_connection.commit()
 
     @staticmethod
-    def dismiss_one(symbol: str, direction: Optional[str] = None) -> int:
+    def dismiss_one(
+        symbol: str,
+        direction: Optional[str] = None,
+        rule_key: Optional[str] = None,
+    ) -> int:
         now = int(time.time() * 1000)
+        clauses = ["symbol = ?", "status = 'triggered'"]
+        params: list = [now, now, symbol]
         if direction:
-            cursor = db_module.write_connection.execute("""
-                UPDATE price_alert_state
-                SET status = 'dismissed', dismissed_at = ?, updated_at = ?
-                WHERE symbol = ? AND direction = ? AND status = 'triggered'
-            """, (now, now, symbol, direction))
-        else:
-            cursor = db_module.write_connection.execute("""
-                UPDATE price_alert_state
-                SET status = 'dismissed', dismissed_at = ?, updated_at = ?
-                WHERE symbol = ? AND status = 'triggered'
-            """, (now, now, symbol))
+            clauses.append("direction = ?")
+            params.append(direction)
+        if rule_key:
+            clauses.append("rule_key = ?")
+            params.append(rule_key)
+        cursor = db_module.write_connection.execute(
+            f"UPDATE price_alert_state SET status = 'dismissed', dismissed_at = ?, updated_at = ? "
+            f"WHERE {' AND '.join(clauses)}",
+            tuple(params),
+        )
         db_module.write_connection.commit()
         return cursor.rowcount
 

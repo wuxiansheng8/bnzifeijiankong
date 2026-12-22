@@ -7,14 +7,52 @@ bisect lookups to keep memory usage ~3.5 MB on low-RAM VPS hosts.
 
 from array import array
 from bisect import bisect_left, bisect_right
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 import time
-from typing import Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from loguru import logger
 
 
-DEFAULT_PRICE_ALERT_CONFIG: Dict[str, object] = {
+BJT = timezone(timedelta(hours=8))
+DAILY_DAYS = 5
+MAX_PRICE_ALERT_RULES = 5
+
+
+def compute_daily_anchors_bjt(now_ms: int, days: int = DAILY_DAYS) -> List[Tuple[str, int]]:
+    """
+    Compute `days` consecutive 08:00 (UTC+8) anchor timestamps ending at the most recent 08:00 <= now.
+    - Before 08:00 BJT (e.g. 12-22 02:39): anchor_0 is 12-21 08:00 -> col 0 is "今日(08:00)",
+      col 1 is "12-20" (12-21 08:00 vs 12-20 08:00), ..., col 4 is "12-17".
+    - At/after 08:00 BJT (e.g. 12-22 14:00): anchor_0 is 12-22 08:00 -> col 0 is "今日(08:00)",
+      col 1 is "12-21" (12-22 08:00 vs 12-21 08:00), ..., col 4 is "12-18".
+    Returns [(label, anchor_ts_ms), ...] of length `days`.
+    """
+    now_bjt = datetime.fromtimestamp(now_ms / 1000.0, tz=BJT)
+    today_8am = now_bjt.replace(hour=8, minute=0, second=0, microsecond=0)
+    anchor_0 = today_8am if now_bjt >= today_8am else (today_8am - timedelta(days=1))
+
+    anchors: List[Tuple[str, int]] = []
+    for k in range(days):
+        dt = anchor_0 - timedelta(days=k)
+        label = "今日(08:00)" if k == 0 else dt.strftime("%m-%d")
+        anchors.append((label, int(dt.timestamp() * 1000)))
+    return anchors
+
+DEFAULT_PRICE_ALERT_RULE: Dict[str, Any] = {
+    "id": "r1",
+    "mode": "rolling",  # "rolling" | "daily"
+    "window_minutes": 30,
+    "enabled": True,
+    "up_threshold": 30.0,
+    "down_threshold": -30.0,
+    "cooldown_minutes": 5,
+}
+
+DEFAULT_PRICE_ALERT_CONFIG: Dict[str, Any] = {
     "enabled": False,
+    "rules": [dict(DEFAULT_PRICE_ALERT_RULE)],
+    # Legacy top-level mirror fields for backward compatibility
     "window_minutes": 30,
     "up_threshold": 30.0,
     "down_threshold": -30.0,
@@ -22,8 +60,84 @@ DEFAULT_PRICE_ALERT_CONFIG: Dict[str, object] = {
 }
 
 
-def normalize_price_alert_config(raw: object) -> Dict[str, object]:
-    """Normalize price_alert_config from JSON string or dict with safe bounds."""
+def price_rule_key(mode: str, window_minutes: int) -> str:
+    """Stable deterministic key for price_alert_state per (symbol, direction, rule_key)."""
+    if mode == "daily" or window_minutes <= 0:
+        return "daily"
+    return f"m{int(window_minutes)}"
+
+
+def format_price_window_label(window_minutes: int, mode: str = "rolling") -> str:
+    """Human-readable label for a price alert window."""
+    if mode == "daily" or window_minutes <= 0:
+        return "今日(08:00)"
+    m = int(window_minutes)
+    if m >= 60 and m % 60 == 0:
+        return f"{m // 60}小时"
+    return f"{m}分钟"
+
+
+def _normalize_single_rule(raw_rule: Any, fallback_id: str) -> Dict[str, Any]:
+    r = raw_rule if isinstance(raw_rule, dict) else {}
+
+    rule_id = str(r.get("id") or "").strip() or fallback_id
+    raw_mode = str(r.get("mode") or "rolling").strip().lower()
+    mode = "daily" if raw_mode == "daily" else "rolling"
+
+    if mode == "daily":
+        window_minutes = 0
+    else:
+        raw_win = r.get("window_minutes", DEFAULT_PRICE_ALERT_RULE["window_minutes"])
+        try:
+            window_minutes = max(1, min(1440, int(raw_win)))
+        except (TypeError, ValueError):
+            window_minutes = 30
+
+    raw_cd = r.get("cooldown_minutes", DEFAULT_PRICE_ALERT_RULE["cooldown_minutes"])
+    try:
+        cooldown_minutes = max(1, min(1440, int(raw_cd)))
+    except (TypeError, ValueError):
+        cooldown_minutes = 5
+
+    raw_up = r.get("up_threshold") if "up_threshold" in r else DEFAULT_PRICE_ALERT_RULE["up_threshold"]
+    raw_down = r.get("down_threshold") if "down_threshold" in r else DEFAULT_PRICE_ALERT_RULE["down_threshold"]
+
+    up_threshold: Optional[float] = None
+    if raw_up is not None and raw_up != "":
+        try:
+            val = float(raw_up)
+            up_threshold = abs(val) if val != 0 else None
+        except (TypeError, ValueError):
+            up_threshold = None
+
+    down_threshold: Optional[float] = None
+    if raw_down is not None and raw_down != "":
+        try:
+            val = float(raw_down)
+            down_threshold = -abs(val) if val != 0 else None
+        except (TypeError, ValueError):
+            down_threshold = None
+
+    enabled = bool(r.get("enabled", True))
+
+    return {
+        "id": rule_id,
+        "mode": mode,
+        "window_minutes": window_minutes,
+        "enabled": enabled,
+        "up_threshold": up_threshold,
+        "down_threshold": down_threshold,
+        "cooldown_minutes": cooldown_minutes,
+    }
+
+
+def normalize_price_alert_config(raw: object) -> Dict[str, Any]:
+    """
+    Normalize price_alert_config from JSON string or dict with safe bounds.
+    Supports both new multi-rule format (`rules: [...]`) and legacy single-rule format
+    (auto-migrated into a 1-item `rules` list). Always populates top-level legacy mirror
+    fields (`window_minutes`, `up_threshold`, `down_threshold`, `cooldown_minutes`).
+    """
     import json
 
     parsed: dict = {}
@@ -39,34 +153,53 @@ def normalize_price_alert_config(raw: object) -> Dict[str, object]:
 
     enabled = bool(parsed.get("enabled", DEFAULT_PRICE_ALERT_CONFIG["enabled"]))
 
-    raw_win = parsed.get("window_minutes", DEFAULT_PRICE_ALERT_CONFIG["window_minutes"])
-    try:
-        window_minutes = max(1, min(1440, int(raw_win)))
-    except (TypeError, ValueError):
-        window_minutes = 30
+    raw_rules = parsed.get("rules")
+    rules: List[Dict[str, Any]] = []
+    if isinstance(raw_rules, list) and len(raw_rules) > 0:
+        seen_ids: set[str] = set()
+        seen_rule_keys: set[str] = set()
+        for idx, item in enumerate(raw_rules):
+            if len(rules) >= MAX_PRICE_ALERT_RULES:
+                break
+            norm = _normalize_single_rule(item, fallback_id=f"r{idx + 1}")
+            r_key = price_rule_key(norm["mode"], norm["window_minutes"])
+            if r_key in seen_rule_keys:
+                continue
+            seen_rule_keys.add(r_key)
+            if norm["id"] in seen_ids:
+                norm["id"] = f"r{idx + 1}"
+            seen_ids.add(norm["id"])
+            rules.append(norm)
+    else:
+        # Legacy single-rule config -> migrate transparently into rules[0]
+        legacy_rule = {
+            "id": "r1",
+            "mode": "rolling",
+            "window_minutes": parsed.get("window_minutes", DEFAULT_PRICE_ALERT_RULE["window_minutes"]),
+            "enabled": True,
+            "up_threshold": parsed.get("up_threshold", DEFAULT_PRICE_ALERT_RULE["up_threshold"])
+            if "up_threshold" in parsed
+            else DEFAULT_PRICE_ALERT_RULE["up_threshold"],
+            "down_threshold": parsed.get("down_threshold", DEFAULT_PRICE_ALERT_RULE["down_threshold"])
+            if "down_threshold" in parsed
+            else DEFAULT_PRICE_ALERT_RULE["down_threshold"],
+            "cooldown_minutes": parsed.get("cooldown_minutes", DEFAULT_PRICE_ALERT_RULE["cooldown_minutes"]),
+        }
+        rules.append(_normalize_single_rule(legacy_rule, fallback_id="r1"))
 
-    raw_cd = parsed.get("cooldown_minutes", DEFAULT_PRICE_ALERT_CONFIG["cooldown_minutes"])
-    try:
-        cooldown_minutes = max(1, min(1440, int(raw_cd)))
-    except (TypeError, ValueError):
-        cooldown_minutes = 5
-
-    raw_up = parsed.get("up_threshold", DEFAULT_PRICE_ALERT_CONFIG["up_threshold"])
-    raw_down = parsed.get("down_threshold", DEFAULT_PRICE_ALERT_CONFIG["down_threshold"])
-
-    up_threshold = float(raw_up) if raw_up is not None else None
-    down_threshold = float(raw_down) if raw_down is not None else None
-    if up_threshold is not None and up_threshold <= 0:
-        up_threshold = abs(up_threshold) or None
-    if down_threshold is not None and down_threshold > 0:
-        down_threshold = -abs(down_threshold)
+    # Pick primary rolling rule for legacy top-level mirror fields
+    primary = next(
+        (r for r in rules if r["enabled"] and r["mode"] == "rolling"),
+        next((r for r in rules if r["mode"] == "rolling"), rules[0]),
+    )
 
     return {
         "enabled": enabled,
-        "window_minutes": window_minutes,
-        "up_threshold": up_threshold,
-        "down_threshold": down_threshold,
-        "cooldown_minutes": cooldown_minutes,
+        "rules": rules,
+        "window_minutes": primary["window_minutes"] if primary["window_minutes"] > 0 else 60,
+        "up_threshold": primary["up_threshold"],
+        "down_threshold": primary["down_threshold"],
+        "cooldown_minutes": primary["cooldown_minutes"],
     }
 
 

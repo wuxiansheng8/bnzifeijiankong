@@ -223,3 +223,212 @@ async def test_price_alerts_daily_5d_and_long_rolling_from_db(tmp_path):
         price_api.config.DB_PATH = original_api_db
         conn.close()
         db_module.write_connection = original_conn
+
+
+def test_normalize_price_alert_config_legacy_and_multi_rule():
+    from app.services.price_window import normalize_price_alert_config
+
+    # Legacy single-rule auto-migration
+    legacy = normalize_price_alert_config({
+        "enabled": True,
+        "window_minutes": 60,
+        "up_threshold": 25.0,
+        "down_threshold": 20.0,  # positive input auto-converted to negative
+        "cooldown_minutes": 15,
+    })
+    assert legacy["enabled"] is True
+    assert len(legacy["rules"]) == 1
+    assert legacy["rules"][0]["mode"] == "rolling"
+    assert legacy["rules"][0]["window_minutes"] == 60
+    assert legacy["rules"][0]["up_threshold"] == 25.0
+    assert legacy["rules"][0]["down_threshold"] == -20.0
+    assert legacy["window_minutes"] == 60
+
+    # Multi-rule with rolling + daily + max cap (5)
+    multi = normalize_price_alert_config({
+        "enabled": True,
+        "rules": [
+            {"id": "a", "mode": "rolling", "window_minutes": 15, "enabled": True, "up_threshold": 15, "down_threshold": None, "cooldown_minutes": 10},
+            {"id": "b", "mode": "daily", "window_minutes": 999, "enabled": True, "up_threshold": 40, "down_threshold": -30, "cooldown_minutes": 60},
+            {"id": "c", "mode": "rolling", "window_minutes": 240, "enabled": False, "up_threshold": 35, "down_threshold": -35, "cooldown_minutes": 30},
+            {"id": "d", "mode": "rolling", "window_minutes": 720, "enabled": True, "up_threshold": 45, "down_threshold": -40, "cooldown_minutes": 60},
+            {"id": "e", "mode": "rolling", "window_minutes": 1440, "enabled": True, "up_threshold": 50, "down_threshold": -50, "cooldown_minutes": 120},
+            {"id": "f", "mode": "rolling", "window_minutes": 5, "enabled": True, "up_threshold": 10, "down_threshold": -10, "cooldown_minutes": 5},
+        ],
+    })
+    assert len(multi["rules"]) == 5
+    assert multi["rules"][0]["down_threshold"] is None
+    assert multi["rules"][1]["mode"] == "daily"
+    assert multi["rules"][1]["window_minutes"] == 0
+    assert multi["window_minutes"] == 15  # synced from first enabled rolling rule
+
+
+@pytest.mark.asyncio
+async def test_price_evaluator_multi_rule_rolling_and_daily(tmp_path):
+    """Verify multi-rule evaluation fires independently for 15m (RAM), 4h (DB slice), and daily 08:00 (DB slice), and supports per-rule dismiss."""
+    import json
+    import sqlite3
+    import time
+    import app.db as db_module
+    from app.db import init_schema
+    from app.api import price_alerts as price_api
+    from app.repository.funding_repo import FundingRepository
+    from app.repository.settings_repo import SettingsRepository
+    from app.services import price_evaluator as pe_mod
+    from app.services.price_window import price_window_store
+    from app.services.registry import registry
+
+    db_file = str(tmp_path / "test_multi_rule.db")
+    conn = sqlite3.connect(db_file)
+    conn.row_factory = sqlite3.Row
+    init_schema(conn, "admin", "$2b$12$dummyhash")
+
+    original_conn = db_module.write_connection
+    original_pe_db = pe_mod.config.DB_PATH
+    original_api_db = price_api.config.DB_PATH
+    db_module.write_connection = conn
+    pe_mod.config.DB_PATH = db_file
+    price_api.config.DB_PATH = db_file
+
+    async def fake_execute_write(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    original_exec_write = db_module.execute_write
+    original_api_exec_write = price_api.execute_write
+    db_module.execute_write = fake_execute_write
+    price_api.execute_write = fake_execute_write
+
+    svc = pe_mod.PriceEvaluatorService()
+    try:
+        cfg = {
+            "enabled": True,
+            "rules": [
+                {"id": "r15", "mode": "rolling", "window_minutes": 15, "enabled": True, "up_threshold": 15.0, "down_threshold": -15.0, "cooldown_minutes": 15},
+                {"id": "r240", "mode": "rolling", "window_minutes": 240, "enabled": True, "up_threshold": 30.0, "down_threshold": -30.0, "cooldown_minutes": 60},
+                {"id": "rdaily", "mode": "daily", "window_minutes": 0, "enabled": True, "up_threshold": 40.0, "down_threshold": -40.0, "cooldown_minutes": 120},
+            ],
+        }
+        SettingsRepository.update({"price_alert_config": json.dumps(cfg)})
+
+        now_ms = int(time.time() * 1000)
+        sym = "MULTI99USDT"
+        # 15m base in RAM: 1.0 -> live 1.5 (+50%)
+        price_window_store.record(sym, 1.0, now_ms - 15 * 60_000)
+        # 4h base in DB: 1.05 -> live 1.5 (+42.86%)
+        FundingRepository.insert_snapshot(sym, 0.005, 4, now_ms - 240 * 60_000 + 15_000, mark=1.05)
+        # 08:00 anchor in DB: 1.0 -> live 1.5 (+50%)
+        anchor_0_ts = price_api.compute_daily_anchors_bjt(now_ms, days=1)[0][1]
+        FundingRepository.insert_snapshot(sym, 0.005, 4, anchor_0_ts + 20_000, mark=1.0)
+        registry.update(sym, 0.005, 1.5, now_ms + 3600_000, 4)
+
+        fired = await svc.evaluate_once()
+        assert fired == 3
+
+        # Immediate second pass must be suppressed by per-rule cooldown
+        assert await svc.evaluate_once() == 0
+
+        ov = await price_api.get_price_alerts_overview(username="admin")
+        trig_keys = {(t["symbol"], t["direction"], t["rule_key"]) for t in ov["triggered"]}
+        assert (sym, "up", "m15") in trig_keys
+        assert (sym, "up", "m240") in trig_keys
+        assert (sym, "up", "daily") in trig_keys
+        daily_item = next(t for t in ov["triggered"] if t["rule_key"] == "daily")
+        assert daily_item["window_label"] == "今日(08:00)"
+
+        # Dismiss only the daily rule; m15 and m240 remain active
+        res = await price_api.dismiss_price_triggered(sym, direction="up", rule_key="daily", username="admin")
+        assert res["dismissed"] == 1
+        ov2 = await price_api.get_price_alerts_overview(username="admin")
+        remaining_keys = {t["rule_key"] for t in ov2["triggered"] if t["symbol"] == sym}
+        assert remaining_keys == {"m15", "m240"}
+
+        # Verify daily (08:00 BJT) rule resets cooldown across 08:00 rollover:
+        # Simulate that 'daily' had fired 30m BEFORE anchor_0_ts (yesterday's daily bar, within 120m cooldown)
+        conn.execute(
+            "UPDATE price_alert_state SET status = 'triggered', fired_at = ?, dismissed_at = NULL "
+            "WHERE symbol = ? AND direction = 'up' AND rule_key = 'daily'",
+            (anchor_0_ts - 30 * 60_000, sym),
+        )
+        conn.commit()
+        # Next pass is on today's anchor_0_ts -> yesterday's pre-08:00 cooldown must NOT block today's trigger
+        assert await svc.evaluate_once() == 1
+        # And immediately after firing on today's anchor_0_ts, today's 120m cooldown MUST block re-fire
+        assert await svc.evaluate_once() == 0
+    finally:
+        svc.clear_caches()
+        pe_mod.config.DB_PATH = original_pe_db
+        price_api.config.DB_PATH = original_api_db
+        db_module.execute_write = original_exec_write
+        price_api.execute_write = original_api_exec_write
+        conn.close()
+        db_module.write_connection = original_conn
+
+
+@pytest.mark.asyncio
+async def test_settings_rejects_duplicate_price_rule_windows_and_preserves_single_side(tmp_path):
+    """Verify PUT /api/settings rejects duplicate observation windows (400) and keeps omitted single-sided threshold as None."""
+    import sqlite3
+    from fastapi import HTTPException
+    import app.db as db_module
+    from app.db import init_schema
+    from app.api import settings as settings_api
+
+    db_file = str(tmp_path / "test_settings_price_rules.db")
+    key_file = tmp_path / "master.key"
+    key_file.write_bytes(b"0" * 32)
+    conn = sqlite3.connect(db_file)
+    conn.row_factory = sqlite3.Row
+    init_schema(conn, "admin", "$2b$12$dummyhash")
+
+    original_conn = db_module.write_connection
+    original_db_path = settings_api.config.DB_PATH
+    original_key_path = settings_api.config.MASTER_KEY_PATH
+    original_exec_write = settings_api.execute_write
+    db_module.write_connection = conn
+    settings_api.config.DB_PATH = db_file
+    settings_api.config.MASTER_KEY_PATH = str(key_file)
+
+    async def fake_execute_write(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    settings_api.execute_write = fake_execute_write
+    try:
+        # 1) Duplicate rolling 60m window -> HTTP 400
+        dup_req = settings_api.SettingsUpdate(
+            price_alert_config=settings_api.PriceAlertConfigItem(
+                enabled=True,
+                rules=[
+                    settings_api.PriceAlertRuleItem(id="r1", mode="rolling", window_minutes=60, up_threshold=20.0),
+                    settings_api.PriceAlertRuleItem(id="r2", mode="rolling", window_minutes=60, up_threshold=40.0),
+                ],
+            )
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await settings_api.update_settings(dup_req, username="admin")
+        assert exc_info.value.status_code == 400
+
+        # 2) Valid single-sided rule (only up_threshold provided, down_threshold omitted -> stays None)
+        ok_req = settings_api.SettingsUpdate(
+            price_alert_config=settings_api.PriceAlertConfigItem(
+                enabled=True,
+                rules=[
+                    settings_api.PriceAlertRuleItem(id="r1", mode="rolling", window_minutes=15, up_threshold=18.0),
+                    settings_api.PriceAlertRuleItem(id="r2", mode="daily", window_minutes=0, down_threshold=-35.0),
+                ],
+            )
+        )
+        await settings_api.update_settings(ok_req, username="admin")
+        saved = await settings_api.get_settings(username="admin")
+        rules = saved["price_alert_config"]["rules"]
+        assert len(rules) == 2
+        assert rules[0]["up_threshold"] == 18.0
+        assert rules[0]["down_threshold"] is None
+        assert rules[1]["mode"] == "daily"
+        assert rules[1]["up_threshold"] is None
+        assert rules[1]["down_threshold"] == -35.0
+    finally:
+        settings_api.config.DB_PATH = original_db_path
+        settings_api.config.MASTER_KEY_PATH = original_key_path
+        settings_api.execute_write = original_exec_write
+        conn.close()
+        db_module.write_connection = original_conn

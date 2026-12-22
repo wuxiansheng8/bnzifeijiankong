@@ -81,19 +81,25 @@ class FlashDutyNotifier:
     async def send(self, msg: AlertMessage) -> SendResult:
         """Send alert notification (Critical only, not Ok)"""
         if msg.alert_type in ("price_pump", "price_dump"):
-            alert_key = f"bnprice:{msg.symbol}:{msg.kind}:{msg.created_at}"
+            alert_key = (
+                f"bnprice:{msg.symbol}:{msg.kind}:{msg.rule_key}:{msg.created_at}"
+                if msg.rule_key
+                else f"bnprice:{msg.symbol}:{msg.kind}:{msg.created_at}"
+            )
             label = "暴涨" if msg.alert_type == "price_pump" else "暴跌"
             sign = "+" if msg.rate > 0 else ""
-            title = f"{msg.symbol} {msg.window_minutes}分钟{label} {sign}{msg.rate:.2f}%"
+            win_text = msg.window_label or ("今日(08:00)" if msg.window_minutes <= 0 else f"{msg.window_minutes}分钟")
+            title = f"{msg.symbol} {win_text}{label} {sign}{msg.rate:.2f}%"
             description = (
                 f"交易对: {msg.symbol}\n"
-                f"窗口: {msg.window_minutes}分钟\n"
+                f"窗口: {win_text}\n"
                 f"涨跌幅: {sign}{msg.rate:.2f}% (阈值 {msg.threshold:+.2f}%)\n"
                 f"价格: {msg.base_price:g} -> {msg.current_price:g} USDT"
             )
             labels = {
                 "symbol": msg.symbol,
                 "window_minutes": str(msg.window_minutes),
+                "rule_key": msg.rule_key or f"m{msg.window_minutes}",
                 "kind": msg.kind,
             }
             return await self._send_event("Critical", alert_key, title, description, labels)
@@ -131,9 +137,13 @@ class FlashDutyNotifier:
         
         return await self._send_event("Ok", alert_key, title, description)
     
-    async def send_price_ok(self, symbol: str, kind: str, created_at: int) -> SendResult:
+    async def send_price_ok(self, symbol: str, kind: str, created_at: int, rule_key: str = "") -> SendResult:
         """Send Ok event to close a price anomaly Critical alert after delay."""
-        alert_key = f"bnprice:{symbol}:{kind}:{created_at}"
+        alert_key = (
+            f"bnprice:{symbol}:{kind}:{rule_key}:{created_at}"
+            if rule_key
+            else f"bnprice:{symbol}:{kind}:{created_at}"
+        )
         title = f"{symbol} 价格异动告警已关闭"
         description = f"价格监控: {symbol} 异动告警已自动关闭 (20秒延迟)"
         return await self._send_event("Ok", alert_key, title, description)

@@ -246,8 +246,19 @@ export interface TakerFlowResponse {
   spot: TakerFlowSection;
 }
 
+export interface PriceAlertRule {
+  id: string;
+  mode: 'rolling' | 'daily';
+  window_minutes: number;
+  enabled: boolean;
+  up_threshold: number | null;
+  down_threshold: number | null;
+  cooldown_minutes: number;
+}
+
 export interface PriceAlertConfig {
   enabled: boolean;
+  rules?: PriceAlertRule[];
   window_minutes: number;
   up_threshold: number | null;
   down_threshold: number | null;
@@ -257,7 +268,9 @@ export interface PriceAlertConfig {
 export interface PriceTriggeredItem {
   symbol: string;
   direction: 'up' | 'down';
+  rule_key?: string;
   window_minutes: number;
+  window_label?: string;
   base_price: number;
   trigger_price: number;
   current_price: number;
@@ -539,10 +552,17 @@ export const api = {
       .then((r) => r.data);
   },
 
-  async dismissPriceTriggered(symbol: string, direction?: string): Promise<{ success: boolean; dismissed: number }> {
+  async dismissPriceTriggered(
+    symbol: string,
+    direction?: string,
+    ruleKey?: string,
+  ): Promise<{ success: boolean; dismissed: number }> {
+    const params: Record<string, string> = {};
+    if (direction) params.direction = direction;
+    if (ruleKey) params.rule_key = ruleKey;
     return http
       .delete<{ success: boolean; dismissed: number }>(`/price-alerts/triggered/${encodeURIComponent(symbol)}`, {
-        params: direction ? { direction } : undefined,
+        params: Object.keys(params).length > 0 ? params : undefined,
       })
       .then((r) => r.data);
   },

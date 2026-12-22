@@ -122,6 +122,8 @@ class NotifierWorkerService:
                 funding_time=message.get("funding_time", 0),
                 created_at=message["created_at"],
                 window_minutes=message.get("window_minutes", 0),
+                window_label=message.get("window_label", ""),
+                rule_key=message.get("rule_key", ""),
                 base_price=message.get("base_price", 0.0),
                 current_price=message.get("current_price", 0.0),
             )
@@ -141,6 +143,7 @@ class NotifierWorkerService:
                             message["symbol"],
                             message["kind"],
                             message["created_at"],
+                            rule_key=message.get("rule_key", ""),
                         )
                     else:
                         self.schedule_ok_task(
@@ -295,9 +298,9 @@ class NotifierWorkerService:
         except Exception as e:
             logger.error(f"FlashDuty Ok send error: {e} - ok_sent remains 0 for retry")
     
-    def schedule_price_ok_task(self, symbol: str, kind: str, created_at: int):
+    def schedule_price_ok_task(self, symbol: str, kind: str, created_at: int, rule_key: str = ""):
         """Schedule 20s delay Ok task for a price anomaly FlashDuty Critical alert."""
-        task_key = f"price:{symbol}:{kind}:{created_at}"
+        task_key = f"price:{symbol}:{kind}:{rule_key}:{created_at}" if rule_key else f"price:{symbol}:{kind}:{created_at}"
         with get_read_conn(config.DB_PATH) as conn:
             settings = SettingsRepository.get(conn)
             delay = settings.get("fd_ok_delay_sec", 20) if settings else 20
@@ -312,7 +315,7 @@ class NotifierWorkerService:
                 key = self.cipher.decrypt(st["flashduty_key_enc"], st["flashduty_key_nonce"])
                 notifier = FlashDutyNotifier(key)
                 try:
-                    await notifier.send_price_ok(symbol, kind, created_at)
+                    await notifier.send_price_ok(symbol, kind, created_at, rule_key=rule_key)
                 finally:
                     await notifier.close()
             except asyncio.CancelledError:
@@ -322,6 +325,9 @@ class NotifierWorkerService:
             finally:
                 self.ok_tasks.pop(task_key, None)
 
+        prev_task = self.ok_tasks.pop(task_key, None)
+        if prev_task and not prev_task.done():
+            prev_task.cancel()
         self.ok_tasks[task_key] = asyncio.create_task(_delayed())
 
     async def stop(self):

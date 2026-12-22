@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 import json
 from loguru import logger
 
@@ -10,7 +10,11 @@ from app.api.auth import require_auth
 from app.repository.settings_repo import SettingsRepository
 from app.security import AESCipher
 from app.services.rules import normalize_interval_thresholds
-from app.services.price_window import normalize_price_alert_config
+from app.services.price_window import (
+    format_price_window_label,
+    normalize_price_alert_config,
+    price_rule_key,
+)
 
 
 router = APIRouter()
@@ -23,11 +27,22 @@ class IntervalThresholdItem(BaseModel):
     pos: Optional[float] = None
 
 
+class PriceAlertRuleItem(BaseModel):
+    id: str = "r1"
+    mode: str = "rolling"  # "rolling" | "daily"
+    window_minutes: int = 30
+    enabled: bool = True
+    up_threshold: Optional[float] = None
+    down_threshold: Optional[float] = None
+    cooldown_minutes: int = 5
+
+
 class PriceAlertConfigItem(BaseModel):
     enabled: bool = False
+    rules: Optional[List[PriceAlertRuleItem]] = None
     window_minutes: int = 30
-    up_threshold: Optional[float] = 30.0
-    down_threshold: Optional[float] = -30.0
+    up_threshold: Optional[float] = None
+    down_threshold: Optional[float] = None
     cooldown_minutes: int = 5
 
 
@@ -151,7 +166,35 @@ async def update_settings(req: SettingsUpdate, username: str = Depends(require_a
                 updates["neg_threshold"] = cfg_8h["neg"]
             updates["pos_threshold"] = cfg_8h.get("pos")
     if "price_alert_config" in req.model_fields_set and req.price_alert_config is not None:
-        normalized_price = normalize_price_alert_config(req.price_alert_config.model_dump())
+        if req.price_alert_config.rules:
+            seen_keys: set[str] = set()
+            for r_item in req.price_alert_config.rules:
+                r_mode = "daily" if (r_item.mode or "").strip().lower() == "daily" else "rolling"
+                r_win = 0 if r_mode == "daily" else max(1, min(1440, int(r_item.window_minutes)))
+                r_key = price_rule_key(r_mode, r_win)
+                if r_key in seen_keys:
+                    dup_label = format_price_window_label(r_win, r_mode)
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"价格异动规则存在重复的观察窗口（{dup_label}），请合并或修改",
+                    )
+                seen_keys.add(r_key)
+        raw_price_dump = req.price_alert_config.model_dump(exclude_unset=True)
+        raw_price_dump.setdefault("enabled", req.price_alert_config.enabled)
+        if req.price_alert_config.rules is not None:
+            raw_price_dump["rules"] = [
+                {
+                    "id": item.id,
+                    "mode": item.mode,
+                    "window_minutes": item.window_minutes,
+                    "enabled": item.enabled,
+                    "up_threshold": item.up_threshold,
+                    "down_threshold": item.down_threshold,
+                    "cooldown_minutes": item.cooldown_minutes,
+                }
+                for item in req.price_alert_config.rules
+            ]
+        normalized_price = normalize_price_alert_config(raw_price_dump)
         updates["price_alert_config"] = json.dumps(normalized_price)
     if "recovery_ratio" in req.model_fields_set:
         updates["recovery_ratio"] = req.recovery_ratio

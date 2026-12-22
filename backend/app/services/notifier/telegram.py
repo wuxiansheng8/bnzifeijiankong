@@ -79,10 +79,11 @@ class TelegramNotifier:
             emoji = "🚀" if is_pump else "🔻"
             label = "价格暴涨异动" if is_pump else "价格暴跌异动"
             sign = "+" if msg.rate > 0 else ""
+            win_text = msg.window_label or ("今日(08:00)" if msg.window_minutes <= 0 else f"{msg.window_minutes}分钟")
             text = (
                 f"{emoji} <b>{label}</b>\n\n"
                 f"交易对: <code>{symbol_esc}</code>\n"
-                f"{msg.window_minutes}分钟涨跌幅: <b>{sign}{msg.rate:.2f}%</b>\n"
+                f"{win_text}涨跌幅: <b>{sign}{msg.rate:.2f}%</b>\n"
                 f"触发阈值: {msg.threshold:+.2f}%\n"
                 f"价格变化: {msg.base_price:g} → <b>{msg.current_price:g}</b> USDT"
             )

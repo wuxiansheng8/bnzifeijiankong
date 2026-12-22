@@ -78,77 +78,130 @@
 
       <!-- ②-B 价格异动告警 -->
       <GlassCard title="价格异动告警">
-        <n-form label-placement="left" label-width="140" class="settings-form">
-          <n-form-item label="启用价格异动监控">
-            <n-switch v-model:value="settingsForm.price_alert_config.enabled" />
-          </n-form-item>
+        <template #extra>
+          <div class="price-card-extra">
+            <span class="switch-cell">
+              <span class="switch-state">启用价格异动监控</span>
+              <n-switch v-model:value="settingsForm.price_alert_config.enabled" size="small" />
+            </span>
+            <n-button
+              size="small"
+              type="primary"
+              secondary
+              :disabled="!settingsForm.price_alert_config.enabled || settingsForm.price_alert_config.rules.length >= MAX_PRICE_RULES"
+              @click="addPriceAlertRule"
+            >
+              + 添加规则 ({{ settingsForm.price_alert_config.rules.length }} / {{ MAX_PRICE_RULES }})
+            </n-button>
+          </div>
+        </template>
 
-          <n-form-item label="观察时间窗口">
-            <div class="field-with-hint">
+        <div class="price-rules-matrix" :class="{ 'master-disabled': !settingsForm.price_alert_config.enabled }">
+          <div class="price-rules-head">
+            <span>监控类型 / 窗口</span>
+            <span>开关</span>
+            <span>涨幅阈值（≥）</span>
+            <span>跌幅阈值（≤）</span>
+            <span>重复提醒</span>
+            <span class="align-right">操作</span>
+          </div>
+
+          <div
+            v-for="(rule, idx) in settingsForm.price_alert_config.rules"
+            :key="rule.id"
+            class="price-rules-row"
+            :class="{ disabled: !settingsForm.price_alert_config.enabled || !rule.enabled }"
+          >
+            <div class="rule-window-cell">
+              <n-select
+                v-model:value="rule.mode"
+                :options="priceRuleModeOptions"
+                size="small"
+                class="rule-mode-select"
+                :disabled="!settingsForm.price_alert_config.enabled || !rule.enabled"
+                @update:value="(val: 'rolling' | 'daily') => handleRuleModeChange(rule, val)"
+              />
               <n-input-number
-                v-model:value="settingsForm.price_alert_config.window_minutes"
+                v-if="rule.mode === 'rolling'"
+                v-model:value="rule.window_minutes"
                 :min="1"
                 :max="1440"
                 :step="5"
-                :disabled="!settingsForm.price_alert_config.enabled"
-                class="price-num-input"
+                size="small"
+                :disabled="!settingsForm.price_alert_config.enabled || !rule.enabled"
+                class="rule-win-input"
               >
                 <template #suffix>分钟</template>
               </n-input-number>
-              <span class="muted-hint">计算口径：(当前标记价 − N 分钟前价格) ÷ N 分钟前价格</span>
+              <span v-else class="daily-anchor-pill" title="对比最近一次北京时间 08:00 价格">
+                每日 08:00
+              </span>
             </div>
-          </n-form-item>
 
-          <n-form-item label="涨幅阈值（≥）">
-            <div class="field-with-hint">
-              <n-input-number
-                v-model:value="settingsForm.price_alert_config.up_threshold"
-                :step="1"
-                :precision="2"
-                clearable
+            <div class="switch-cell">
+              <n-switch
+                v-model:value="rule.enabled"
+                size="small"
                 :disabled="!settingsForm.price_alert_config.enabled"
-                class="price-num-input"
-                placeholder="留空关闭"
-              >
-                <template #suffix>%</template>
-              </n-input-number>
-              <span class="muted-hint">留空表示关闭暴涨告警</span>
+              />
+              <span class="switch-state">{{ rule.enabled ? '开' : '关' }}</span>
             </div>
-          </n-form-item>
 
-          <n-form-item label="跌幅阈值（≤）">
-            <div class="field-with-hint">
-              <n-input-number
-                v-model:value="settingsForm.price_alert_config.down_threshold"
-                :step="1"
-                :precision="2"
-                clearable
-                :disabled="!settingsForm.price_alert_config.enabled"
-                class="price-num-input"
-                placeholder="留空关闭"
-              >
-                <template #suffix>%</template>
-              </n-input-number>
-              <span class="muted-hint">输入 -30 或 30 均可（保存时自动按跌 30% 处理）；留空关闭</span>
-            </div>
-          </n-form-item>
+            <n-input-number
+              v-model:value="rule.up_threshold"
+              :step="1"
+              :precision="2"
+              size="small"
+              clearable
+              :disabled="!settingsForm.price_alert_config.enabled || !rule.enabled"
+              class="rule-num-input"
+              placeholder="留空关闭"
+            >
+              <template #suffix>%</template>
+            </n-input-number>
 
-          <n-form-item label="重复提醒间隔">
-            <div class="field-with-hint">
-              <n-input-number
-                v-model:value="settingsForm.price_alert_config.cooldown_minutes"
-                :min="1"
-                :max="1440"
-                :step="1"
-                :disabled="!settingsForm.price_alert_config.enabled"
-                class="price-num-input"
+            <n-input-number
+              v-model:value="rule.down_threshold"
+              :step="1"
+              :precision="2"
+              size="small"
+              clearable
+              :disabled="!settingsForm.price_alert_config.enabled || !rule.enabled"
+              class="rule-num-input"
+              placeholder="留空关闭"
+            >
+              <template #suffix>%</template>
+            </n-input-number>
+
+            <n-input-number
+              v-model:value="rule.cooldown_minutes"
+              :min="1"
+              :max="1440"
+              :step="5"
+              size="small"
+              :disabled="!settingsForm.price_alert_config.enabled || !rule.enabled"
+              class="rule-num-input"
+            >
+              <template #suffix>分钟</template>
+            </n-input-number>
+
+            <div class="rule-action-cell">
+              <button
+                type="button"
+                class="rule-del-btn"
+                :disabled="!settingsForm.price_alert_config.enabled || settingsForm.price_alert_config.rules.length <= 1"
+                :title="settingsForm.price_alert_config.rules.length <= 1 ? '至少保留 1 条规则' : '删除该规则'"
+                @click="removePriceAlertRule(idx)"
               >
-                <template #suffix>分钟</template>
-              </n-input-number>
-              <span class="muted-hint">持续暴涨/暴跌时每隔 N 分钟再次推送 TG 与电话</span>
+                ×
+              </button>
             </div>
-          </n-form-item>
-        </n-form>
+          </div>
+        </div>
+
+        <div class="muted-note">
+          可自由添加最多 {{ MAX_PRICE_RULES }} 条规则，支持自定义滚动分钟数或「今日(08:00)」日线对比；涨幅/跌幅留空关闭单边。≤ 60 分钟走内存秒级监控，&gt; 60 分钟与日线复用数据库索引切片，不额外占内存。
+        </div>
       </GlassCard>
 
       <!-- ③ Telegram -->
@@ -352,6 +405,7 @@ import {
   NInput,
   NInputNumber,
   NModal,
+  NSelect,
   NSpace,
   NSwitch,
   NTag,
@@ -378,13 +432,26 @@ interface IntervalThresholdConfig {
   pos: number | null;
 }
 
-interface PriceAlertFormConfig {
+interface PriceAlertRuleForm {
+  id: string;
+  mode: 'rolling' | 'daily';
+  window_minutes: number | null;
   enabled: boolean;
-  window_minutes: number;
   up_threshold: number | null;
   down_threshold: number | null;
-  cooldown_minutes: number;
+  cooldown_minutes: number | null;
 }
+
+interface PriceAlertFormConfig {
+  enabled: boolean;
+  rules: PriceAlertRuleForm[];
+}
+
+const MAX_PRICE_RULES = 5;
+const priceRuleModeOptions = [
+  { label: '滚动窗口', value: 'rolling' as const },
+  { label: '今日(08:00)', value: 'daily' as const },
+];
 
 interface SettingsFormState {
   interval_thresholds: Record<IntervalKey, IntervalThresholdConfig>;
@@ -442,10 +509,17 @@ const settingsForm = reactive<SettingsFormState>({
   },
   price_alert_config: {
     enabled: false,
-    window_minutes: 30,
-    up_threshold: 30,
-    down_threshold: -30,
-    cooldown_minutes: 5,
+    rules: [
+      {
+        id: 'r1',
+        mode: 'rolling',
+        window_minutes: 60,
+        enabled: true,
+        up_threshold: 30,
+        down_threshold: -30,
+        cooldown_minutes: 30,
+      },
+    ],
   },
   tg_enabled: false,
   tg_bot_token: '',
@@ -746,6 +820,46 @@ const accountColumns: DataTableColumns<AccountItem> = [
   },
 ];
 
+function addPriceAlertRule(): void {
+  const rules = settingsForm.price_alert_config.rules;
+  if (rules.length >= MAX_PRICE_RULES) return;
+  const presets: Array<{ mode: 'rolling' | 'daily'; win: number; up: number; down: number; cd: number }> = [
+    { mode: 'rolling', win: 15, up: 15, down: -15, cd: 15 },
+    { mode: 'rolling', win: 60, up: 30, down: -30, cd: 30 },
+    { mode: 'rolling', win: 240, up: 40, down: -35, cd: 60 },
+    { mode: 'daily', win: 0, up: 50, down: -40, cd: 120 },
+    { mode: 'rolling', win: 1440, up: 60, down: -45, cd: 120 },
+  ];
+  const usedKeys = new Set(
+    rules.map((r) => (r.mode === 'daily' ? 'daily' : `m${Math.round(r.window_minutes || 60)}`)),
+  );
+  const pick =
+    presets.find((p) => !usedKeys.has(p.mode === 'daily' ? 'daily' : `m${p.win}`)) ?? presets[0];
+  const nextId = `r${Date.now().toString(36).slice(-4)}${rules.length + 1}`;
+  rules.push({
+    id: nextId,
+    mode: pick.mode,
+    window_minutes: pick.win,
+    enabled: true,
+    up_threshold: pick.up,
+    down_threshold: pick.down,
+    cooldown_minutes: pick.cd,
+  });
+}
+
+function removePriceAlertRule(idx: number): void {
+  if (settingsForm.price_alert_config.rules.length <= 1) return;
+  settingsForm.price_alert_config.rules.splice(idx, 1);
+}
+
+function handleRuleModeChange(rule: PriceAlertRuleForm, val: 'rolling' | 'daily'): void {
+  if (val === 'daily') {
+    rule.window_minutes = 0;
+  } else if (!rule.window_minutes || rule.window_minutes <= 0) {
+    rule.window_minutes = 60;
+  }
+}
+
 async function fetchAccounts(): Promise<void> {
   accountsLoading.value = true;
   try {
@@ -788,12 +902,39 @@ async function fetchSettings(): Promise<void> {
         ? (data.price_alert_config as Record<string, unknown>)
         : null;
     if (rawPriceCfg) {
+      const rawRules = Array.isArray(rawPriceCfg.rules) ? rawPriceCfg.rules : null;
+      const parsedRules: PriceAlertRuleForm[] = [];
+      if (rawRules && rawRules.length > 0) {
+        rawRules.slice(0, MAX_PRICE_RULES).forEach((item, idx) => {
+          if (item && typeof item === 'object') {
+            const r = item as Record<string, unknown>;
+            const mode = r.mode === 'daily' ? 'daily' : 'rolling';
+            parsedRules.push({
+              id: asString(r.id, `r${idx + 1}`) || `r${idx + 1}`,
+              mode,
+              window_minutes: mode === 'daily' ? 0 : asNumber(r.window_minutes, 60),
+              enabled: asBoolean(r.enabled, true),
+              up_threshold: asNullableNumber(r.up_threshold),
+              down_threshold: asNullableNumber(r.down_threshold),
+              cooldown_minutes: asNumber(r.cooldown_minutes, 30),
+            });
+          }
+        });
+      }
+      if (parsedRules.length === 0) {
+        parsedRules.push({
+          id: 'r1',
+          mode: 'rolling',
+          window_minutes: asNumber(rawPriceCfg.window_minutes, 30),
+          enabled: true,
+          up_threshold: asNullableNumber(rawPriceCfg.up_threshold),
+          down_threshold: asNullableNumber(rawPriceCfg.down_threshold),
+          cooldown_minutes: asNumber(rawPriceCfg.cooldown_minutes, 5),
+        });
+      }
       settingsForm.price_alert_config = {
         enabled: asBoolean(rawPriceCfg.enabled, false),
-        window_minutes: asNumber(rawPriceCfg.window_minutes, 30),
-        up_threshold: asNullableNumber(rawPriceCfg.up_threshold),
-        down_threshold: asNullableNumber(rawPriceCfg.down_threshold),
-        cooldown_minutes: asNumber(rawPriceCfg.cooldown_minutes, 5),
+        rules: parsedRules,
       };
     }
     settingsForm.tg_enabled = asBoolean(data.tg_enabled, false);
@@ -994,7 +1135,61 @@ async function handleTestFlashduty(): Promise<void> {
   }
 }
 
+function formatPriceRuleLabel(mode: 'rolling' | 'daily', win: number): string {
+  if (mode === 'daily' || win <= 0) return '今日(08:00)';
+  return win >= 60 && win % 60 === 0 ? `${win / 60}小时` : `${win}分钟`;
+}
+
 async function handleSaveSettings(): Promise<void> {
+  // Validate & normalize price alert rules before submitting
+  const rawRules = settingsForm.price_alert_config.rules;
+  const seenRuleKeys = new Set<string>();
+  const normalizedRules = rawRules.map((r) => {
+    const mode: 'rolling' | 'daily' = r.mode === 'daily' ? 'daily' : 'rolling';
+    const win =
+      mode === 'daily' ? 0 : Math.max(1, Math.min(1440, Math.round(r.window_minutes || 60)));
+    const cd = Math.max(1, Math.min(1440, Math.round(r.cooldown_minutes || 5)));
+    const up =
+      typeof r.up_threshold === 'number' && Number.isFinite(r.up_threshold) && r.up_threshold !== 0
+        ? Math.abs(r.up_threshold)
+        : null;
+    const down =
+      typeof r.down_threshold === 'number' && Number.isFinite(r.down_threshold) && r.down_threshold !== 0
+        ? -Math.abs(r.down_threshold)
+        : null;
+    return {
+      id: r.id,
+      mode,
+      window_minutes: win,
+      enabled: r.enabled,
+      up_threshold: up,
+      down_threshold: down,
+      cooldown_minutes: cd,
+    };
+  });
+
+  for (const r of normalizedRules) {
+    const rKey = r.mode === 'daily' ? 'daily' : `m${r.window_minutes}`;
+    if (seenRuleKeys.has(rKey)) {
+      message.warning(
+        `价格异动规则存在重复的观察窗口（${formatPriceRuleLabel(r.mode, r.window_minutes)}），请合并或修改`,
+      );
+      return;
+    }
+    seenRuleKeys.add(rKey);
+    if (
+      settingsForm.price_alert_config.enabled &&
+      r.enabled &&
+      r.up_threshold === null &&
+      r.down_threshold === null
+    ) {
+      message.warning(
+        `已开启的规则「${formatPriceRuleLabel(r.mode, r.window_minutes)}」请至少填写涨幅或跌幅阈值之一，或将该规则开关关闭`,
+      );
+      return;
+    }
+  }
+
   savingSettings.value = true;
   try {
     const payload: Record<string, unknown> = {
@@ -1003,7 +1198,10 @@ async function handleSaveSettings(): Promise<void> {
         '4': { ...settingsForm.interval_thresholds['4'] },
         '1': { ...settingsForm.interval_thresholds['1'] },
       },
-      price_alert_config: { ...settingsForm.price_alert_config },
+      price_alert_config: {
+        enabled: settingsForm.price_alert_config.enabled,
+        rules: normalizedRules,
+      },
       tg_enabled: settingsForm.tg_enabled,
       tg_chat_id: settingsForm.tg_chat_id.trim(),
       flashduty_enabled: settingsForm.flashduty_enabled,
@@ -1023,6 +1221,8 @@ async function handleSaveSettings(): Promise<void> {
     }
 
     await api.updateSettings(payload);
+    // Sync normalized values (e.g. negative sign on down_threshold, clamped window/cooldown) back to UI
+    settingsForm.price_alert_config.rules = normalizedRules.map((r) => ({ ...r }));
     settingsForm.tg_bot_token = '';
     settingsForm.flashduty_integration_key = '';
     message.success('设置已保存');
@@ -1120,6 +1320,137 @@ onMounted(() => {
 
 .price-num-input {
   width: 220px;
+}
+
+.price-card-extra {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.price-rules-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.price-rules-matrix.master-disabled {
+  opacity: 0.6;
+}
+
+.price-rules-head,
+.price-rules-row {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.45fr) 78px minmax(110px, 1fr) minmax(110px, 1fr) minmax(110px, 1fr) 44px;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px;
+}
+
+.price-rules-head {
+  font-size: 12px;
+  color: var(--text-2);
+  border-bottom: 1px solid var(--glass-border);
+  padding-bottom: 8px;
+}
+
+.price-rules-row {
+  border-radius: 10px;
+  transition: opacity 0.16s ease, background-color 0.16s ease;
+}
+
+.price-rules-row:hover {
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.price-rules-row.disabled {
+  opacity: 0.62;
+}
+
+.rule-window-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rule-mode-select {
+  width: 112px;
+  flex-shrink: 0;
+}
+
+.rule-win-input {
+  flex: 1;
+  min-width: 96px;
+}
+
+.daily-anchor-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #3b82f6;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  white-space: nowrap;
+}
+
+.rule-num-input {
+  width: 100%;
+}
+
+.rule-action-cell,
+.align-right {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.rule-del-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.rule-del-btn:hover:not(:disabled) {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.rule-del-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+@media (max-width: 860px) {
+  .price-rules-head {
+    display: none;
+  }
+
+  .price-rules-row {
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    padding: 10px;
+    border: 1px solid var(--glass-border);
+  }
+
+  .rule-window-cell {
+    grid-column: 1 / -1;
+  }
 }
 
 @media (max-width: 720px) {

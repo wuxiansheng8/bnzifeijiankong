@@ -464,6 +464,80 @@ def init_schema(conn: sqlite3.Connection, web_user: str, web_pass_hash: str):
         conn.commit()
         logger.info("Schema version 6 applied successfully")
 
+    # Schema version 7: 价格异动多规则支持（price_alert_state 主键扩展为 symbol + direction + rule_key）
+    if current_version < 7:
+        logger.info("Applying schema version 7 (multi-rule price_alert_state.rule_key)...")
+        import time
+
+        pas_cols = {row[1] for row in conn.execute("PRAGMA table_info(price_alert_state)")}
+        if pas_cols and "rule_key" not in pas_cols:
+            conn.execute("""
+                CREATE TABLE price_alert_state_v7 (
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    rule_key TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'triggered',
+                    window_minutes INTEGER NOT NULL,
+                    base_price REAL NOT NULL,
+                    trigger_price REAL NOT NULL,
+                    change_pct REAL NOT NULL,
+                    threshold REAL NOT NULL,
+                    fired_at INTEGER NOT NULL,
+                    dismissed_at INTEGER,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (symbol, direction, rule_key)
+                )
+            """)
+            conn.execute("""
+                INSERT INTO price_alert_state_v7 (
+                    symbol, direction, rule_key, status, window_minutes,
+                    base_price, trigger_price, change_pct, threshold,
+                    fired_at, dismissed_at, updated_at
+                )
+                SELECT
+                    symbol,
+                    direction,
+                    CASE WHEN window_minutes <= 0 THEN 'daily' ELSE 'm' || window_minutes END,
+                    status,
+                    window_minutes,
+                    base_price,
+                    trigger_price,
+                    change_pct,
+                    threshold,
+                    fired_at,
+                    dismissed_at,
+                    updated_at
+                FROM price_alert_state
+            """)
+            conn.execute("DROP TABLE price_alert_state")
+            conn.execute("ALTER TABLE price_alert_state_v7 RENAME TO price_alert_state")
+            logger.info("Migrated price_alert_state to composite PK (symbol, direction, rule_key)")
+        elif not pas_cols:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS price_alert_state (
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    rule_key TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'triggered',
+                    window_minutes INTEGER NOT NULL,
+                    base_price REAL NOT NULL,
+                    trigger_price REAL NOT NULL,
+                    change_pct REAL NOT NULL,
+                    threshold REAL NOT NULL,
+                    fired_at INTEGER NOT NULL,
+                    dismissed_at INTEGER,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (symbol, direction, rule_key)
+                )
+            """)
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+            (7, int(time.time() * 1000), "Extend price_alert_state PK with rule_key for multi-rule price alerts"),
+        )
+        conn.commit()
+        logger.info("Schema version 7 applied successfully")
+
 
 async def initialize_database(db_path: str, web_user: str, web_pass_hash: str):
     """

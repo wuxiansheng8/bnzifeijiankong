@@ -55,15 +55,50 @@ const activeWindowLabel = computed<string>(() => {
 
 const windowTabs = computed<{ minutes: number; label: string }[]>(() => {
   const presets = [5, 15, 30, 60, 240, 720, 1440]
-  const cfgWin = alertConfig.value.window_minutes
   const set = new Set<number>(presets)
+  const cfgWin = alertConfig.value.window_minutes
   if (cfgWin > 0) set.add(cfgWin)
+  if (Array.isArray(alertConfig.value.rules)) {
+    for (const r of alertConfig.value.rules) {
+      if (r.mode === 'rolling' && r.window_minutes > 0) {
+        set.add(r.window_minutes)
+      }
+    }
+  }
   return Array.from(set)
     .sort((a, b) => a - b)
     .map((m) => ({
       minutes: m,
       label: m >= 60 && m % 60 === 0 ? `${m / 60}小时` : `${m}分钟`,
     }))
+})
+
+function formatRuleWindowText(mode: 'rolling' | 'daily', win: number): string {
+  if (mode === 'daily' || win <= 0) return '今日(08:00)'
+  return win >= 60 && win % 60 === 0 ? `${win / 60}小时` : `${win}分钟`
+}
+
+const activeAlertRules = computed(() => {
+  if (!alertConfig.value.enabled) return []
+  if (!Array.isArray(alertConfig.value.rules)) {
+    const hasThr =
+      alertConfig.value.up_threshold !== null || alertConfig.value.down_threshold !== null
+    return hasThr
+      ? [{ mode: 'rolling' as const, window_minutes: alertConfig.value.window_minutes }]
+      : []
+  }
+  return alertConfig.value.rules.filter(
+    (r) => r.enabled && (r.up_threshold !== null || r.down_threshold !== null),
+  )
+})
+
+const isPriceAlertMonitoring = computed<boolean>(() => activeAlertRules.value.length > 0)
+
+const configStatusText = computed<string>(() => {
+  if (!alertConfig.value.enabled) return '价格告警未开启（可在全局设置启用）'
+  if (activeAlertRules.value.length === 0) return '价格告警无生效规则（请检查规则开关与阈值）'
+  const labels = activeAlertRules.value.map((r) => formatRuleWindowText(r.mode, r.window_minutes))
+  return `监控中 · ${labels.join(' / ')}`
 })
 
 function itemSortMetric(item: PriceMarketItem): number | null {
@@ -199,9 +234,14 @@ async function handleClearTriggered(): Promise<void> {
 }
 
 async function handleDismissTriggered(item: PriceTriggeredItem): Promise<void> {
-  await api.dismissPriceTriggered(item.symbol, item.direction)
+  await api.dismissPriceTriggered(item.symbol, item.direction, item.rule_key)
   triggered.value = triggered.value.filter(
-    (x) => !(x.symbol === item.symbol && x.direction === item.direction),
+    (x) =>
+      !(
+        x.symbol === item.symbol &&
+        x.direction === item.direction &&
+        (x.rule_key ?? `m${x.window_minutes}`) === (item.rule_key ?? `m${item.window_minutes}`)
+      ),
   )
 }
 
@@ -226,8 +266,8 @@ onUnmounted(() => {
     <GlassCard title="已触发告警" class="triggered-card">
       <template #extra>
         <div class="triggered-extra">
-          <span class="config-pill" :class="{ active: alertConfig.enabled }">
-            {{ alertConfig.enabled ? `监控中 · ${alertConfig.window_minutes}分钟` : '价格告警未开启（可在全局设置启用）' }}
+          <span class="config-pill" :class="{ active: isPriceAlertMonitoring }">
+            {{ configStatusText }}
           </span>
           <button
             v-if="triggered.length > 0"
@@ -250,7 +290,7 @@ onUnmounted(() => {
       <div v-else class="triggered-list">
         <div
           v-for="item in triggered"
-          :key="`${item.symbol}-${item.direction}`"
+          :key="`${item.symbol}-${item.direction}-${item.rule_key || item.window_minutes}`"
           class="triggered-row"
           @click="openDrawer(item.symbol)"
         >
@@ -258,7 +298,7 @@ onUnmounted(() => {
           <span class="num-cell" :class="pctClass(item.live_change_pct)">
             {{ formatPct(item.live_change_pct) }}
           </span>
-          <span class="num-cell muted-cell">{{ item.window_minutes }}m</span>
+          <span class="num-cell muted-cell">{{ item.window_label || (item.window_minutes <= 0 ? '今日(08:00)' : `${item.window_minutes}m`) }}</span>
           <span class="num-cell price-range">
             {{ formatPrice(item.base_price) }} → {{ formatPrice(item.current_price) }}
           </span>
@@ -564,7 +604,7 @@ onUnmounted(() => {
 
 .triggered-row {
   display: grid;
-  grid-template-columns: 1.2fr 0.9fr 0.55fr 1.6fr 0.6fr 1.1fr 28px;
+  grid-template-columns: 1.2fr 0.9fr 0.85fr 1.6fr 0.55fr 1.1fr 28px;
   align-items: center;
   gap: 10px;
   padding: 9px 10px;
