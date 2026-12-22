@@ -430,7 +430,7 @@ onUnmounted(() => {
         </div>
 
         <!-- 滚动模式行 -->
-        <template v-if="viewMode === 'rolling'">
+        <template v-else-if="viewMode === 'rolling'">
           <div
             v-for="item in visibleItems"
             :key="item.symbol"
@@ -471,7 +471,20 @@ onUnmounted(() => {
         </template>
 
         <!-- 日线(5日 · 08:00) 矩阵行 -->
-        <template v-else>
+        <div v-else class="daily-rows-body">
+          <!-- 整列贯通背景带：单一 DOM 覆盖首行至末行，彻底消除逐格断开 -->
+          <div class="daily-col-backdrop" aria-hidden="true">
+            <span />
+            <span
+              v-for="(col, idx) in displayDailyColumns"
+              :key="`bg-${col.key}`"
+              :class="{ 'col-daily-old': idx >= 2, 'is-sorted-col': dailySortIdx === idx }"
+            />
+            <span />
+            <span class="col-rate" />
+            <span class="col-ai" />
+          </div>
+
           <div
             v-for="item in visibleItems"
             :key="item.symbol"
@@ -496,10 +509,7 @@ onUnmounted(() => {
               v-for="(col, idx) in displayDailyColumns"
               :key="col.key"
               class="num-cell daily-pct-cell align-right"
-              :class="[
-                pctClass(item.daily_changes?.[idx]),
-                { 'col-daily-old': idx >= 2, 'col-sorted': dailySortIdx === idx },
-              ]"
+              :class="[pctClass(item.daily_changes?.[idx]), { 'col-daily-old': idx >= 2 }]"
             >
               {{ formatPct(item.daily_changes?.[idx], '—') }}
             </span>
@@ -516,7 +526,7 @@ onUnmounted(() => {
               </button>
             </span>
           </div>
-        </template>
+        </div>
       </div>
 
       <div v-if="filteredItems.length > DEFAULT_VISIBLE" class="expand-bar">
@@ -764,9 +774,39 @@ onUnmounted(() => {
 }
 
 .price-head--daily,
-.price-row--daily {
+.price-row--daily,
+.daily-col-backdrop {
   grid-template-columns: 1.35fr 0.95fr 0.78fr 0.78fr 0.78fr 0.78fr 0.95fr 0.75fr 44px;
   gap: 8px;
+}
+
+.daily-rows-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.daily-col-backdrop {
+  position: absolute;
+  top: -6px;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  display: grid;
+  padding: 0 10px;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.daily-col-backdrop .is-sorted-col {
+  background: var(--sort-col-bg);
+  border-radius: 0 0 8px 8px;
+}
+
+.price-row--daily {
+  position: relative;
+  z-index: 1;
 }
 
 .price-head {
@@ -870,11 +910,6 @@ onUnmounted(() => {
 
 .daily-pct-cell {
   padding: 2px 6px;
-  border-radius: 6px;
-}
-
-.daily-pct-cell.col-sorted {
-  background: var(--sort-col-bg);
 }
 
 .sort-indicator {
@@ -936,7 +971,8 @@ onUnmounted(() => {
   }
 
   .price-head--daily,
-  .price-row--daily {
+  .price-row--daily,
+  .daily-col-backdrop {
     grid-template-columns: 1.2fr 0.9fr 0.8fr 0.85fr 40px;
   }
 
