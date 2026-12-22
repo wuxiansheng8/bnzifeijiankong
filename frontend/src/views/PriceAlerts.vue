@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { NButton } from 'naive-ui'
 import GlassCard from '@/components/GlassCard.vue'
 import SymbolHistoryDrawer from '@/components/SymbolHistoryDrawer.vue'
@@ -138,7 +138,18 @@ const drawerOpen = ref<boolean>(false)
 const activeSymbol = ref<string>('')
 const aiModalOpen = ref<boolean>(false)
 const aiSymbol = ref<string>('')
+const priceTableRef = ref<HTMLElement | null>(null)
 let pollTimer: number | null = null
+
+function scrollTableToTop(): void {
+  if (priceTableRef.value) {
+    priceTableRef.value.scrollTop = 0
+  }
+}
+
+watch(searchQuery, () => {
+  scrollTableToTop()
+})
 
 function openDrawer(symbol: string): void {
   activeSymbol.value = symbol
@@ -152,6 +163,7 @@ function openAiModal(symbol: string): void {
 
 function toggleSort(): void {
   sortOrder.value = sortOrder.value === 'desc' ? 'asc' : 'desc'
+  scrollTableToTop()
 }
 
 function toggleDailySort(idx: number): void {
@@ -161,11 +173,13 @@ function toggleDailySort(idx: number): void {
     dailySortIdx.value = idx
     sortOrder.value = 'desc'
   }
+  scrollTableToTop()
 }
 
 function selectWindow(minutes: number): void {
   viewMode.value = 'rolling'
   selectedWindow.value = minutes
+  scrollTableToTop()
   void fetchOverview()
 }
 
@@ -174,6 +188,7 @@ function selectDailyMode(): void {
   viewMode.value = 'daily'
   dailySortIdx.value = 0
   sortOrder.value = 'desc'
+  scrollTableToTop()
   void fetchOverview()
 }
 
@@ -369,7 +384,7 @@ onUnmounted(() => {
         </div>
       </template>
 
-      <div class="price-table">
+      <div ref="priceTableRef" class="price-table">
         <!-- 1. 滚动时间窗口表头 -->
         <div v-if="viewMode === 'rolling'" class="price-head">
           <span>交易对</span>
@@ -396,7 +411,7 @@ onUnmounted(() => {
             :key="col.key"
             type="button"
             class="sort-head-btn align-right"
-            :class="{ 'col-daily-old': idx >= 2 }"
+            :class="{ 'col-daily-old': idx >= 2, 'is-sorted': dailySortIdx === idx }"
             :title="`按 ${col.label} 涨跌幅排序`"
             @click="toggleDailySort(idx)"
           >
@@ -480,8 +495,11 @@ onUnmounted(() => {
             <span
               v-for="(col, idx) in displayDailyColumns"
               :key="col.key"
-              class="num-cell align-right"
-              :class="[pctClass(item.daily_changes?.[idx]), { 'col-daily-old': idx >= 2 }]"
+              class="num-cell daily-pct-cell align-right"
+              :class="[
+                pctClass(item.daily_changes?.[idx]),
+                { 'col-daily-old': idx >= 2, 'col-sorted': dailySortIdx === idx },
+              ]"
             >
               {{ formatPct(item.daily_changes?.[idx], '—') }}
             </span>
@@ -828,20 +846,41 @@ onUnmounted(() => {
   width: 100%;
   padding: 0;
   border: none;
+  border-radius: 7px;
   background: transparent;
   color: inherit;
   font: inherit;
   cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.price-head--daily .sort-head-btn {
+  padding: 3px 6px;
 }
 
 .sort-head-btn:hover {
   color: var(--text-1);
 }
 
+.sort-head-btn.is-sorted {
+  color: var(--sort-active-fg);
+  font-weight: 700;
+  background: var(--sort-active-bg);
+}
+
+.daily-pct-cell {
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.daily-pct-cell.col-sorted {
+  background: var(--sort-col-bg);
+}
+
 .sort-indicator {
   font-size: 12px;
   font-weight: 700;
-  color: #2563eb;
+  color: var(--sort-active-fg);
 }
 
 .mono-bold {

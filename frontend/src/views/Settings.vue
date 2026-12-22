@@ -1342,7 +1342,7 @@ onMounted(() => {
 .price-rules-head,
 .price-rules-row {
   display: grid;
-  grid-template-columns: minmax(200px, 1.45fr) 78px minmax(110px, 1fr) minmax(110px, 1fr) minmax(110px, 1fr) 44px;
+  grid-template-columns: minmax(224px, 1.55fr) 78px minmax(110px, 1fr) minmax(110px, 1fr) minmax(110px, 1fr) 44px;
   align-items: center;
   gap: 12px;
   padding: 6px 8px;
@@ -1375,7 +1375,7 @@ onMounted(() => {
 }
 
 .rule-mode-select {
-  width: 112px;
+  width: 130px;
   flex-shrink: 0;
 }
 
